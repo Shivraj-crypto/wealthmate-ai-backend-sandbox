@@ -1,4 +1,3 @@
-
 from app.database import Base
 
 from sqlalchemy import (
@@ -12,7 +11,14 @@ from sqlalchemy import (
     Index,
     func,
     Text,
-    JSON
+    JSON,
+    Boolean,
+    CheckConstraint,
+    Date,
+    Numeric,
+    false,
+    true,
+    text,
 )
 
 
@@ -23,13 +29,28 @@ class Asset(Base):
 
     id = Column(Integer, primary_key=True)
 
-    symbol = Column(String(50), nullable=False)
+    public_id = Column(String(160), nullable=False)
+    symbol = Column(String(100), nullable=False)
     name = Column(String(200), nullable=False)
 
     category = Column(String(30), nullable=False)
     market = Column(String(10), nullable=False)
-    exchange = Column(String(50), nullable=False, default="UNKNOWN")
+    exchange = Column(String(50), nullable=False, default="UNKNOWN", server_default="UNKNOWN")
     currency = Column(String(10), nullable=False)
+
+    current_price = Column(Numeric(28, 10))
+    previous_close = Column(Numeric(28, 10))
+    change_percent = Column(Numeric(12, 6))
+    open = Column(Numeric(28, 10))
+    high = Column(Numeric(28, 10))
+    low = Column(Numeric(28, 10))
+    volume = Column(Numeric(28, 8))
+    week_52_high = Column(Numeric(28, 10))
+    week_52_low = Column(Numeric(28, 10))
+    market_state = Column(String(30))
+    quote_status = Column(String(20), nullable=False, server_default="PENDING")
+    quote_timestamp = Column(DateTime(timezone=True))
+    ingested_at = Column(DateTime(timezone=True))
 
     created_at = Column(
         DateTime(timezone=True),
@@ -52,7 +73,85 @@ class Asset(Base):
             name="unique_asset_symbol_market_exchange"
         ),
         Index("ix_assets_market_category", "market", "category"),
+        UniqueConstraint("public_id", name="uq_assets_public_id"),
+        Index("ix_assets_category", "category"),
+        Index("ix_assets_quote_status", "quote_status"),
+        CheckConstraint(
+            "quote_status IN ('PENDING', 'AVAILABLE', 'STALE', 'ERROR', 'NOT_APPLICABLE')",
+            name="ck_assets_quote_status",
+        ),
+        CheckConstraint(
+            "quote_status NOT IN ('AVAILABLE', 'STALE') OR current_price IS NOT NULL",
+            name="ck_assets_quote_price",
+        ),
+        CheckConstraint(
+            "quote_status NOT IN ('PENDING', 'NOT_APPLICABLE') OR ("
+            'current_price IS NULL AND previous_close IS NULL AND change_percent IS NULL AND '
+            '"open" IS NULL AND high IS NULL AND low IS NULL AND volume IS NULL AND '
+            'week_52_high IS NULL AND week_52_low IS NULL AND market_state IS NULL AND '
+            'quote_timestamp IS NULL AND ingested_at IS NULL)',
+            name="ck_assets_unquoted_fields",
+        ),
+        CheckConstraint(
+            "upper(category) <> 'FNO_FAMILY' OR quote_status = 'NOT_APPLICABLE'",
+            name="ck_assets_family_quote_status",
+        ),
     )
+
+
+class AssetProviderSymbol(Base):
+    __tablename__ = "asset_provider_symbols"
+
+    id = Column(Integer, primary_key=True)
+    asset_id = Column(Integer, ForeignKey("assets.id"), nullable=False)
+    provider = Column(String(30), nullable=False)
+    provider_symbol = Column(String(150), nullable=False)
+    provider_market = Column(String(20), nullable=False, server_default="GLOBAL")
+    provider_exchange = Column(String(50), nullable=False, server_default="UNKNOWN")
+    is_primary = Column(Boolean, nullable=False, server_default=false())
+    is_active = Column(Boolean, nullable=False, server_default=true())
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "provider", "provider_symbol", "provider_market", "provider_exchange",
+            name="uq_asset_provider_identity",
+        ),
+        CheckConstraint("NOT is_primary OR is_active", name="ck_asset_provider_primary_active"),
+        Index("ix_asset_provider_lookup", "asset_id", "provider", "is_active"),
+        Index(
+            "uq_asset_provider_active_primary",
+            "asset_id",
+            "provider",
+            unique=True,
+            postgresql_where=text("is_active AND is_primary"),
+        ),
+    )
+
+
+class Bond(Base):
+    __tablename__ = "bonds"
+
+    bond_id = Column(Integer, primary_key=True)
+    asset_id = Column(Integer, ForeignKey("assets.id"), nullable=False)
+    yield_pct = Column(Numeric(12, 6))
+    coupon_rate = Column(Numeric(12, 6))
+    face_value = Column(Numeric(28, 10))
+    issue_date = Column(Date)
+    maturity_date = Column(Date)
+    issuer = Column(String(150))
+    bond_type = Column(String(50))
+    credit_rating = Column(String(20))
+    interest_frequency = Column(String(30))
+    yield_as_of = Column(Date)
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(),
+    )
+
+    __table_args__ = (UniqueConstraint("asset_id", name="uq_bonds_asset_id"),)
 
 
 # 2. STOCKS
