@@ -1,0 +1,842 @@
+// ============================================================
+// WEALTHMATE AI - MASTER DATABASE SCHEMA V2
+// PostgreSQL / DBML
+//
+// Design principles:
+// 1. assets is the single canonical identity for every instrument.
+// 2. Provider symbols are mappings, not internal asset identifiers.
+// 3. Latest quotes live on assets; historical candles live in history.
+// 4. Category-specific tables contain only category-specific fields.
+// 5. Firebase authenticates users; PostgreSQL stores app data.
+// ============================================================
+
+
+// ============================================================
+// 1. MASTER ASSETS
+// Categories: STOCK, INDEX, ETF, MUTUAL_FUND, BOND,
+//             COMMODITY, CRYPTO, FNO_FAMILY, FUTURE, OPTION
+//
+// Quote values are nullable until the first valid provider quote arrives.
+// quote_timestamp = provider's timestamp for the quote, when supplied.
+// ingested_at = when WealthMate received/stored the quote.
+// ============================================================
+
+Table assets {
+  id int [pk, increment]
+
+  // Stable WealthMate API key, e.g. TSE:7203.
+  public_id varchar(160) [not null, unique]
+  symbol varchar(100) [not null]
+  name varchar(200) [not null]
+
+  category varchar(30) [not null]
+  market varchar(10) [not null]           // US, IN, GLOBAL
+  exchange varchar(50) [not null, default: 'UNKNOWN']
+  currency varchar(10) [not null]         // USD, INR, etc.
+
+  // Latest quote; nullable until a valid quote is available.
+  current_price decimal(28, 10)
+  previous_close decimal(28, 10)
+  change_percent decimal(12, 6)
+
+  open decimal(28, 10)
+  high decimal(28, 10)
+  low decimal(28, 10)
+  volume decimal(28, 8)
+
+  week_52_high decimal(28, 10)
+  week_52_low decimal(28, 10)
+
+  market_state varchar(30)
+  quote_status varchar(20) [not null, default: 'PENDING']
+  quote_timestamp timestamptz
+  ingested_at timestamptz
+
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (symbol, market, exchange) [unique]
+    (category)
+    (market, category)
+    (quote_status)
+  }
+}
+
+
+// ============================================================
+// 2. ASSET PROVIDER SYMBOLS
+// Maps a canonical WealthMate asset to an external provider symbol.
+// Example: public_id TSE:7203 maps to Yahoo symbol 7203.T.
+// Multiple aliases per asset and provider are allowed.
+// ============================================================
+
+Table asset_provider_symbols {
+  id int [pk, increment]
+  asset_id int [not null, ref: > assets.id]
+
+  provider varchar(30) [not null]         // YAHOO, MASSIVE, etc.
+  provider_symbol varchar(150) [not null]
+  provider_market varchar(20) [not null, default: 'GLOBAL']
+  provider_exchange varchar(50) [not null, default: 'UNKNOWN']
+
+  is_primary boolean [not null, default: false]
+  is_active boolean [not null, default: true]
+
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (provider, provider_symbol, provider_market, provider_exchange) [unique]
+    (asset_id, provider, is_active)
+    // PostgreSQL partial unique index: (asset_id, provider) WHERE is_active AND is_primary.
+  }
+}
+
+
+// ============================================================
+// 3. STOCKS
+// One-to-one extension for stock-specific fundamentals only.
+// Quote fields and ticker identity are stored in assets.
+// ============================================================
+
+Table stocks {
+  stock_id int [pk, increment]
+  asset_id int [not null, unique, ref: - assets.id]
+
+  market_cap decimal(28, 2)
+  avg_volume decimal(28, 8)
+  eps decimal(18, 6)
+  pe_ratio decimal(12, 4)
+  beta decimal(12, 6)
+  dividend_yield decimal(12, 6)
+  shares_outstanding bigint
+
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+
+// ============================================================
+// 4. COMMODITIES
+// Underlying commodity metadata only. Contract expiry/open interest
+// belong to the relevant derivative contract, not this table.
+// ============================================================
+
+Table commodities {
+  commodity_id int [pk, increment]
+  asset_id int [not null, unique, ref: - assets.id]
+
+  commodity_type varchar(50)            // Precious Metal, Energy, etc.
+  unit varchar(30) [not null]            // troy_oz, barrel, kg, mmbtu, pound
+
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+
+// ============================================================
+// 5. GOLD KARAT RATES
+// One row per commodity, karat, date, currency and location.
+// ============================================================
+
+Table gold_karat_rates {
+  id int [pk, increment]
+  commodity_id int [not null, ref: > commodities.commodity_id]
+
+  karat int [not null]                    // 18, 22, 24
+  rate_per_gram decimal(18, 4) [not null]
+  currency varchar(10) [not null]
+  location varchar(100) [not null, default: 'India']
+
+  updated_date date [not null]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (commodity_id, karat, updated_date, currency, location) [unique]
+  }
+}
+
+
+// ============================================================
+// 6. ETFs AND MUTUAL FUNDS
+// assets.category distinguishes ETF from MUTUAL_FUND.
+// ============================================================
+
+Table funds {
+  fund_id int [pk, increment]
+  asset_id int [not null, unique, ref: - assets.id]
+
+  nav decimal(28, 10)
+  aum decimal(28, 4)
+  expense_ratio decimal(10, 6)
+  dividend_yield decimal(12, 6)
+
+  fund_family varchar(150)
+  fund_category varchar(100)
+  benchmark varchar(150)
+
+  return_1y decimal(12, 6)
+  return_3y decimal(12, 6)
+  return_5y decimal(12, 6)
+  returns_as_of date
+
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+
+// ============================================================
+// 7. BONDS
+// ============================================================
+
+Table bonds {
+  bond_id int [pk, increment]
+  asset_id int [not null, unique, ref: - assets.id]
+
+  yield_pct decimal(12, 6)
+  coupon_rate decimal(12, 6)
+  face_value decimal(28, 10)
+
+  issue_date date
+  maturity_date date
+  issuer varchar(150)
+  bond_type varchar(50)
+  credit_rating varchar(20)
+  interest_frequency varchar(30)
+  yield_as_of date
+
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+
+// ============================================================
+// 8. FUTURES AND OPTIONS FAMILIES AND CONTRACTS
+// A family represents a catalog item such as FUTURES-OPTIONS:NIFTY.
+// Families use category FNO_FAMILY and have no tradeable quote.
+// An underlying may be unresolved at import. Resolve it before adding contracts.
+// Each actual FUTURE or OPTION has its own asset row and belongs to a family.
+// ============================================================
+
+Table fno_families {
+  family_asset_id int [pk, ref: - assets.id]
+  underlying_asset_id int [ref: > assets.id]
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (underlying_asset_id)
+  }
+}
+
+Table fno_contracts {
+  contract_id int [pk, increment]
+  asset_id int [not null, unique, ref: - assets.id]
+  family_asset_id int [not null, ref: > fno_families.family_asset_id]
+
+  expiry_date date [not null]
+  option_type varchar(10)                 // CALL or PUT; options only
+  strike_price decimal(28, 10)            // options only
+
+  lot_size int [not null]
+  contract_multiplier decimal(18, 8)
+
+  open_interest bigint
+  open_interest_change bigint
+  implied_volatility decimal(12, 6)
+
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (family_asset_id, expiry_date)
+  }
+}
+
+
+// ============================================================
+// 9. ANALYST RATINGS
+// Individual analyst recommendations for stock assets.
+// ============================================================
+
+Table analyst_ratings {
+  rating_id int [pk, increment]
+  stock_id int [not null, ref: > stocks.stock_id]
+
+  firm varchar(100) [not null]
+  recommendation varchar(30) [not null]
+  action varchar(30) [not null]
+  price_target decimal(28, 10)
+  rating_date date [not null]
+
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (stock_id, rating_date)
+  }
+}
+
+
+// ============================================================
+// 10. ANALYST CONSENSUS
+// ============================================================
+
+Table analyst_consensus {
+  consensus_id int [pk, increment]
+  stock_id int [not null, unique, ref: - stocks.stock_id]
+
+  strong_buy int [not null, default: 0]
+  buy int [not null, default: 0]
+  hold int [not null, default: 0]
+  sell int [not null, default: 0]
+  strong_sell int [not null, default: 0]
+
+  target_mean_price decimal(28, 10)
+  target_high_price decimal(28, 10)
+  target_low_price decimal(28, 10)
+  as_of_date date
+
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+
+// ============================================================
+// 11. NEWS
+// Stores article metadata, not full copyrighted article content.
+// ============================================================
+
+Table news {
+  news_id int [pk, increment]
+
+  provider varchar(30) [not null]
+  external_id varchar(150) [not null]
+
+  title varchar(500) [not null]
+  author varchar(200)
+  description text
+
+  article_url text [not null]
+  image_url text
+
+  publisher_name varchar(150)
+  publisher_homepage_url text
+  publisher_logo_url text
+  publisher_favicon_url text
+
+  market varchar(10)
+  published_at timestamptz [not null]
+  fetched_at timestamptz [not null, default: `now()`]
+
+  tickers jsonb
+  keywords jsonb
+  insights jsonb
+
+  indexes {
+    (provider, external_id) [unique]
+    (published_at)
+  }
+}
+
+
+// ============================================================
+// 12. NEWS ASSETS JUNCTION TABLE
+// Links news to any asset category, not only stocks.
+// Sentiment is specific to the article-asset relationship.
+// ============================================================
+
+Table news_assets {
+  news_id int [not null, ref: > news.news_id]
+  asset_id int [not null, ref: > assets.id]
+
+  sentiment varchar(20)                 // positive, negative, neutral
+  sentiment_reasoning text
+
+  indexes {
+    (news_id, asset_id) [pk]
+    (asset_id, news_id)
+  }
+}
+
+
+// ============================================================
+// 13. SHARED HISTORICAL PRICE DATA
+// Used by all supported asset categories, including F&O contracts.
+// ============================================================
+
+Table history {
+  history_id bigint [pk, increment]
+  asset_id int [not null, ref: > assets.id]
+
+  open decimal(28, 10)
+  high decimal(28, 10)
+  low decimal(28, 10)
+  close decimal(28, 10) [not null]
+  adjusted_close decimal(28, 10)
+  volume decimal(28, 8)
+
+  recorded_at timestamptz [not null]
+  interval varchar(10) [not null]       // 5m, 15m, 1h, 1d, 1wk
+  provider varchar(30) [not null]
+
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (asset_id, recorded_at, interval, provider) [unique]
+    (asset_id, interval, recorded_at)
+  }
+}
+
+
+// ============================================================
+// 14. ASSET PROFILES
+// General company/instrument profile information.
+// ============================================================
+
+Table asset_profiles {
+  profile_id int [pk, increment]
+  asset_id int [not null, unique, ref: - assets.id]
+
+  ceo_name varchar(150)
+  description text
+  employees int
+  sector varchar(100)
+  industry varchar(150)
+  headquarters varchar(200)
+  website varchar(255)
+
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+
+// ============================================================
+// 15. USERS
+// Firebase handles authentication. PostgreSQL stores app profile.
+// firebase_uid is the Firebase UID, not necessarily a UUID.
+// ============================================================
+
+Table users {
+  id uuid [pk, default: `gen_random_uuid()`]
+  firebase_uid varchar(128) [unique, not null]
+
+  email varchar(320)
+  display_name varchar(150)
+  photo_url text
+  email_verified boolean [not null, default: false]
+  is_active boolean [not null, default: true]
+
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+  last_login_at timestamptz
+
+  indexes {
+    (email)
+  }
+}
+
+
+// ============================================================
+// 16. USER ASSET BOOKMARKS
+// ============================================================
+
+Table user_asset_bookmarks {
+  user_id uuid [not null, ref: > users.id]
+  asset_id int [not null, ref: > assets.id]
+
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (user_id, asset_id) [pk]
+    (asset_id)
+  }
+}
+
+
+// ============================================================
+// 17. PORTFOLIOS
+// A user can maintain multiple portfolios.
+// ============================================================
+
+Table portfolios {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+
+  name varchar(100) [not null]
+  description text
+  base_currency varchar(10) [not null, default: 'INR']
+  is_default boolean [not null, default: false]
+
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (user_id, name) [unique]
+    (user_id)
+  }
+}
+
+
+// ============================================================
+// 18. FX RATES AND PORTFOLIO TRANSACTIONS
+// Rate direction: 1 unit of base_currency = rate units of quote_currency.
+// Keep the observations used for historical portfolio valuations.
+// ============================================================
+
+Table fx_rates {
+  id bigint [pk, increment]
+  base_currency varchar(10) [not null]
+  quote_currency varchar(10) [not null]
+  rate decimal(38, 18) [not null]
+  provider varchar(30) [not null]
+  recorded_at timestamptz [not null]
+  ingested_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (base_currency, quote_currency, recorded_at, provider) [unique]
+  }
+}
+
+// Transactions are the source of truth for portfolio activity.
+// Cash movements have no asset_id. Asset trades require one.
+// Gross total_amount and fees use transaction currency.
+Table portfolio_transactions {
+  id bigint [pk, increment]
+  portfolio_id uuid [not null, ref: > portfolios.id]
+  asset_id int [ref: > assets.id]
+
+  client_request_id uuid [not null]      // Reuse for retries of the same operation.
+  transaction_type varchar(20) [not null]
+  // BUY, SELL, DIVIDEND, DEPOSIT, WITHDRAWAL, FEE
+
+  quantity decimal(28, 10)
+  price_per_unit decimal(28, 10)
+  total_amount decimal(28, 10) [not null]
+  fees decimal(28, 10) [not null, default: 0]
+  currency varchar(10) [not null]
+  base_currency varchar(10) [not null]    // Portfolio accounting currency at execution.
+  fx_rate_to_base decimal(38, 18) [not null] // Multiply transaction amounts by this rate.
+  fx_rate_recorded_at timestamptz
+  fx_rate_provider varchar(30)
+
+  executed_at timestamptz [not null]
+  notes text
+  source varchar(20) [not null, default: 'MANUAL']
+
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (portfolio_id, client_request_id) [unique]
+    (portfolio_id, executed_at)
+    (asset_id)
+  }
+}
+
+
+// ============================================================
+// 19. PORTFOLIO POSITIONS
+// Current aggregated holdings, maintained transactionally from trades.
+// Portfolio transactions remain the source of truth.
+// ============================================================
+
+Table portfolio_positions {
+  portfolio_id uuid [not null, ref: > portfolios.id]
+  asset_id int [not null, ref: > assets.id]
+
+  quantity decimal(28, 10) [not null]
+  average_cost_price decimal(28, 10)
+  cost_basis decimal(28, 10)
+  cost_basis_currency varchar(10) [not null] // Applies to average_cost_price and cost_basis.
+
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (portfolio_id, asset_id) [pk]
+    (asset_id)
+  }
+}
+
+
+// ============================================================
+// 20. PORTFOLIO SNAPSHOTS
+// Historical portfolio valuation and performance.
+// external_cash_flow is retained for return calculations.
+// ============================================================
+
+Table portfolio_snapshots {
+  id bigint [pk, increment]
+  portfolio_id uuid [not null, ref: > portfolios.id]
+
+  base_currency varchar(10) [not null]
+  total_market_value decimal(28, 10) [not null]
+  cash_balance decimal(28, 10) [not null, default: 0]
+  total_value decimal(28, 10) [not null]
+
+  cost_basis decimal(28, 10)
+  unrealized_gain_loss decimal(28, 10)
+  realized_gain_loss decimal(28, 10)
+  external_cash_flow decimal(28, 10) [not null, default: 0]
+
+  daily_return_pct decimal(12, 6)
+  cumulative_return_pct decimal(12, 6)
+  recorded_at timestamptz [not null]
+
+  indexes {
+    (portfolio_id, recorded_at) [unique]
+  }
+}
+
+
+// ============================================================
+// 21. CHAT CONVERSATIONS
+// ============================================================
+
+Table chat_conversations {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+
+  title varchar(200)
+  is_archived boolean [not null, default: false]
+
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+  last_message_at timestamptz
+
+  indexes {
+    (user_id, last_message_at)
+    (user_id, id)
+  }
+}
+
+
+// ============================================================
+// 22. CHAT MESSAGES
+// ============================================================
+
+Table chat_messages {
+  id bigint [pk, increment]
+  conversation_id uuid [not null, ref: > chat_conversations.id]
+
+  role varchar(20) [not null]             // USER, ASSISTANT, TOOL
+  content text [not null]
+
+  provider varchar(30)                    // MISTRAL, GEMINI
+  model varchar(100)
+
+  prompt_tokens int
+  completion_tokens int
+  total_tokens int
+
+  status varchar(20) [not null, default: 'COMPLETED']
+  metadata jsonb                          // citations, tool calls, etc.
+
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (conversation_id, created_at)
+  }
+}
+
+
+// ============================================================
+// 23. SUBSCRIPTION PLANS AND OFFERS
+// Plans grant entitlements. Provider offers identify purchasable products.
+// Monthly and yearly PURPLE offers both reference the PURPLE plan.
+// FREE is the default entitlement when no qualifying subscription exists.
+// ============================================================
+
+Table subscription_plans {
+  id int [pk, increment]
+  code varchar(30) [unique, not null]      // FREE, PURPLE
+  name varchar(100) [not null]
+  description text
+
+  is_active boolean [not null, default: true]
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+}
+
+
+Table subscription_offers {
+  id int [pk, increment]
+  plan_id int [not null, ref: > subscription_plans.id]
+  code varchar(80) [not null, unique]
+  provider varchar(30) [not null]         // GOOGLE_PLAY, APP_STORE, RAZORPAY
+  provider_product_id varchar(150) [not null]
+  provider_base_plan_id varchar(150) [not null, default: ''] // Required when the provider distinguishes base plans.
+  billing_interval varchar(20) [not null] // MONTHLY, YEARLY, LIFETIME
+  interval_count int [not null, default: 1]
+  is_active boolean [not null, default: true]
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (provider, provider_product_id, provider_base_plan_id) [unique]
+    (id, provider) [unique]
+    (plan_id, is_active)
+  }
+}
+
+
+// ============================================================
+// 24. PLAN FEATURES
+// ============================================================
+
+Table plan_features {
+  id int [pk, increment]
+  plan_id int [not null, ref: > subscription_plans.id]
+
+  feature_key varchar(100) [not null]
+  feature_value jsonb [not null]
+
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (plan_id, feature_key) [unique]
+  }
+}
+
+
+// ============================================================
+// 25. USER SUBSCRIPTIONS
+// Purchase tokens must be encrypted at application level if retained.
+// ============================================================
+
+Table user_subscriptions {
+  id uuid [pk, default: `gen_random_uuid()`]
+  user_id uuid [not null, ref: > users.id]
+  offer_id int [not null]
+
+  provider varchar(30) [not null]
+  // Stable verified identity within the provider. Resolve linked replacement
+  // tokens to the same subscription when the provider links them.
+  provider_subscription_id varchar(200) [not null]
+  encrypted_purchase_token text
+
+  status varchar(30) [not null]
+  // PENDING, ACTIVE, EXPIRED, CANCELLED, PAST_DUE, PAUSED, REVOKED
+
+  price_amount_minor bigint [not null]  // Actual verified price in purchaser currency.
+  currency varchar(10) [not null]
+
+  started_at timestamptz
+  current_period_start timestamptz
+  current_period_end timestamptz
+  cancel_at_period_end boolean [not null, default: false]
+  canceled_at timestamptz
+  ended_at timestamptz
+
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (user_id, status)
+    (provider, provider_subscription_id) [unique]
+  }
+}
+
+
+Ref: user_subscriptions.(offer_id, provider) > subscription_offers.(id, provider)
+
+// ============================================================
+// 26. SUBSCRIPTION TRANSACTIONS AND PROVIDER EVENTS
+// ============================================================
+
+Table subscription_transactions {
+  id bigint [pk, increment]
+  subscription_id uuid [not null, ref: > user_subscriptions.id]
+
+  provider varchar(30) [not null]
+  provider_transaction_id varchar(200) [not null]
+
+  transaction_type varchar(30) [not null]
+  // PURCHASE, RENEWAL, REFUND, CHARGEBACK
+  status varchar(20) [not null]        // PENDING, SUCCESS, FAILED
+
+  amount_minor bigint [not null]
+  currency varchar(10) [not null]
+
+  billing_period_start timestamptz
+  billing_period_end timestamptz
+  occurred_at timestamptz [not null]
+  provider_metadata jsonb
+
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (provider, provider_transaction_id) [unique]
+    (subscription_id, occurred_at)
+  }
+}
+
+
+// Persist verified events before acknowledging delivery. Retry from the
+// stored event or fetch verified provider state again. Exclude secrets from payload.
+Table subscription_provider_events {
+  id bigint [pk, increment]
+  provider varchar(30) [not null]
+  provider_event_id varchar(255) [not null]
+  event_type varchar(100) [not null]
+  subscription_id uuid [ref: > user_subscriptions.id]
+  status varchar(20) [not null, default: 'RECEIVED'] // RECEIVED, APPLIED, FAILED, IGNORED
+  payload jsonb
+  occurred_at timestamptz
+  received_at timestamptz [not null, default: `now()`]
+  processed_at timestamptz
+
+  indexes {
+    (provider, provider_event_id) [unique]
+    (status, received_at)
+  }
+}
+
+
+// ============================================================
+// 27. USER FEATURE USAGE
+// ============================================================
+
+Table user_feature_usage {
+  id bigint [pk, increment]
+  user_id uuid [not null, ref: > users.id]
+  subscription_id uuid [ref: > user_subscriptions.id]
+
+  feature_key varchar(100) [not null]     // AI_CHAT, etc.
+  period_start timestamptz [not null]
+  period_end timestamptz [not null]
+  usage_count bigint [not null, default: 0]
+
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (user_id, feature_key, period_start) [unique]
+  }
+}
+
+
+// ============================================================
+// IMPLEMENTATION CONSTRAINTS TO ADD IN POSTGRESQL MIGRATIONS
+// DBML documents the structure; enforce these rules with CHECK or
+// partial indexes in actual PostgreSQL migrations:
+//
+// - Normalize public IDs as uppercase catalog keys at import and keep them stable.
+// - assets.category must be one of the supported categories.
+// - Quote statuses are PENDING, AVAILABLE, STALE, ERROR, and NOT_APPLICABLE.
+//   AVAILABLE and STALE require a price. PENDING and NOT_APPLICABLE require
+//   NULL quote fields. FNO_FAMILY uses NOT_APPLICABLE and cannot have candles.
+// - A primary provider alias must be active. Use a partial unique index on
+//   (asset_id, provider) WHERE is_active AND is_primary.
+// - Enforce family and contract categories against assets and require a resolved
+//   underlying before adding a contract. Enforce these cross-table checks with
+//   a trigger or in the same transaction that writes the related rows.
+// - FUTURE contracts must have option_type and strike_price NULL.
+// - OPTION contracts must have option_type CALL/PUT and strike_price set.
+// - Portfolio transaction type must agree with whether asset_id,
+//   quantity and price_per_unit are populated.
+// - FX rates must be positive. Use rate 1 when currencies match.
+//   Cross-currency transactions require the captured rate, timestamp and source.
+// - Keep portfolio base_currency stable once it has transactions. Positions use
+//   that currency for cost basis. Snapshots persist the valuation currency.
+// - Apply each portfolio transaction and update its position atomically. Serialize
+//   concurrent changes to the same position. A replay with the same client_request_id
+//   returns the existing result when the payload matches and conflicts otherwise.
+// - Enforce one default portfolio per user with a partial unique index.
+// - Verify provider ownership before linking a purchase to a user. Deduplicate
+//   provider events and financial transactions separately. Update entitlements
+//   atomically with event processing and reconcile against verified provider state.
+// - Scope portfolio, AI, and subscription queries to the authenticated user.
+// ============================================================
