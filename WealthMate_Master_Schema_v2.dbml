@@ -219,6 +219,12 @@ Table bonds {
 Table fno_families {
   family_asset_id int [pk, ref: - assets.id]
   underlying_asset_id int [ref: > assets.id]
+
+  // Optional rolling futures benchmark. The family asset is never a quoteable contract.
+  reference_symbol varchar(150)
+  reference_price decimal(28, 10)
+  reference_currency varchar(10)
+  reference_quote_at timestamptz
   created_at timestamptz [not null, default: `now()`]
   updated_at timestamptz [not null, default: `now()`]
 

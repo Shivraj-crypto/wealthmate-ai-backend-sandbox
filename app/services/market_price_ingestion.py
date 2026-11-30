@@ -374,6 +374,9 @@ def fetch_nse_report(file_type):
         if file_type == "cash":
             file_name = f"BhavCopy_NSE_CM_0_0_0_{session_date:%Y%m%d}_F_0000.csv"
             path = f"content/cm/{file_name}.zip"
+        elif file_type == "derivatives":
+            file_name = f"BhavCopy_NSE_FO_0_0_0_{session_date:%Y%m%d}_F_0000.csv"
+            path = f"content/fo/{file_name}.zip"
         else:
             file_name = f"ind_close_all_{session_date:%d%m%Y}.csv"
             path = f"content/indices/{file_name}"
@@ -385,12 +388,12 @@ def fetch_nse_report(file_type):
                 continue
             raise
 
-        if file_type == "cash":
+        if file_type in {"cash", "derivatives"}:
             try:
                 with ZipFile(BytesIO(raw)) as archive:
                     raw = archive.read(file_name)
             except (BadZipFile, KeyError) as exc:
-                raise ValueError("NSE returned an invalid cash report archive") from exc
+                raise ValueError("NSE returned an invalid report archive") from exc
         records = list(csv.DictReader(StringIO(raw.decode("utf-8-sig"), newline="")))
         if records:
             return session_date, records

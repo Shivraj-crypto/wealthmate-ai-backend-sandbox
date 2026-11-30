@@ -1,6 +1,7 @@
 from app.database import Base
 
 from sqlalchemy import (
+    BigInteger,
     Integer,
     String,
     Column,
@@ -152,6 +153,41 @@ class Bond(Base):
     )
 
     __table_args__ = (UniqueConstraint("asset_id", name="uq_bonds_asset_id"),)
+
+
+class FnoFamily(Base):
+    __tablename__ = "fno_families"
+
+    family_asset_id = Column(Integer, ForeignKey("assets.id"), primary_key=True)
+    underlying_asset_id = Column(Integer, ForeignKey("assets.id"), index=True)
+    reference_symbol = Column(String(150))
+    reference_price = Column(Numeric(28, 10))
+    reference_currency = Column(String(10))
+    reference_quote_at = Column(DateTime(timezone=True))
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class FnoContract(Base):
+    __tablename__ = "fno_contracts"
+
+    contract_id = Column(Integer, primary_key=True)
+    asset_id = Column(Integer, ForeignKey("assets.id"), nullable=False)
+    family_asset_id = Column(Integer, ForeignKey("fno_families.family_asset_id"), nullable=False)
+    expiry_date = Column(Date, nullable=False)
+    option_type = Column(String(10))
+    strike_price = Column(Numeric(28, 10))
+    lot_size = Column(Integer, nullable=False)
+    contract_multiplier = Column(Numeric(18, 8))
+    open_interest = Column(BigInteger)
+    open_interest_change = Column(BigInteger)
+    implied_volatility = Column(Numeric(12, 6))
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("asset_id", name="uq_fno_contract_asset_id"),
+        Index("ix_fno_contract_family_expiry", "family_asset_id", "expiry_date"),
+    )
 
 
 # 2. STOCKS

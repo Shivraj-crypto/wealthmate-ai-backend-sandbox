@@ -20,11 +20,15 @@ EXCHANGES = {
     "TWSE": ".TW", "XETR": ".DE",
 }
 INDEX_OVERRIDES = {
+    "SPF": "^SP500-40", "SPN": "^GSPE",
     "NIFTY": "^NSEI", "SENSEX": "^BSESN", "BANKNIFTY": "^NSEBANK",
     "CNXFINANCE": "^CNXFIN", "CNX500": "^CRSLDX",
     "CNXMIDCAP": "NIFTY_MIDCAP_100.NS", "SPX": "^GSPC", "DXY": "DX-Y.NYB",
 }
-INDEX_REVIEW = {"SPF", "SPN"}
+# Issuer-confirmed trading currencies for the exact listings.
+# CPG and IHG switched their LSE trading currency in 2026; FFH.U is the USD TSX line.
+TRADING_CURRENCY_OVERRIDES = {"LSE:CPG": "USD", "LSE:IHG": "USD", "TSX:FFH.U": "USD"}
+YAHOO_CRYPTO_SYMBOLS = {"SUI": "SUI20947-USD", "UNI": "UNI7083-USD"}
 OPTION_UNDERLYINGS = {"VIX": "^VIX", "RUT": "^RUT", "SPX": "^SPX"}
 FORMAT = re.compile(r'^\s*(\[.*?), \(\) => require\("(\.\./\.\./assets/comp_logos/[^"]+)"\)\.default\],$')
 TREASURY = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/"
@@ -63,6 +67,8 @@ def yahoo_stock_symbol(item):
             return ticker + ".PA", "Paris candidate inferred from catalog; verify listing venue."
         if "listing data: Netherlands." in notes:
             return ticker + ".AS", "Amsterdam candidate inferred from catalog; verify listing venue."
+        if "listing data: Belgium." in notes:
+            return ticker + ".BR", "Brussels candidate inferred from catalog; verify listing venue."
         return "", "Resolve exact Euronext listing venue."
     if exchange == "HKEX":
         ticker = ticker.zfill(4)
@@ -75,8 +81,6 @@ def choose_mapping(item):
         symbol, note = yahoo_stock_symbol(item)
         return "YAHOO", symbol, "PRICE_HISTORY", note
     if kind == "indices":
-        if ticker in INDEX_REVIEW:
-            return "YAHOO", "", "INDEX_LEVEL", "Verify the exact S&P sector series before assigning a symbol."
         return "YAHOO", INDEX_OVERRIDES.get(ticker, "^" + ticker), "INDEX_LEVEL", ""
     if kind == "etfs":
         return "YAHOO", ticker + (".NS" if market == "india" else ""), "PRICE_HISTORY", ""
@@ -96,7 +100,7 @@ def choose_mapping(item):
     if kind == "commodities":
         return "YAHOO", ticker + "=F", "CONTINUOUS_FUTURES", "Benchmark futures proxy."
     if kind == "crypto":
-        return "YAHOO", ticker + "-USD", "PRICE_HISTORY", ""
+        return "YAHOO", YAHOO_CRYPTO_SYMBOLS.get(ticker, ticker + "-USD"), "PRICE_HISTORY", ""
     raise ValueError(f"Unexpected category: {kind}")
 
 
@@ -116,7 +120,7 @@ def make_rows(mobile):
             "provider": provider,
             "provider_symbol": symbol,
             "data_kind": data_kind,
-            "expected_currency": currency,
+            "expected_currency": TRADING_CURRENCY_OVERRIDES.get(public_id, currency),
             "provider_currency": "",
             "provider_name": "",
             "status": "CANDIDATE" if symbol else "MAPPING_REVIEW",
@@ -172,6 +176,11 @@ def probe_yahoo(row):
         "futures-options": {"FUTURE"}, "commodities": {"FUTURE"},
     }[row["category"]]
     asset_type = meta.get("instrumentType")
+    if (
+        row["category"] == "etfs" and row["market"] == "india"
+        and symbol.endswith(".NS") and meta.get("exchangeName") == "NSI"
+    ):
+        allowed_types.add("EQUITY")
     close = series.get("indicators", {}).get("quote", [{}])[0].get("close", [])
     bars = sum(isinstance(value, (float, int)) and math.isfinite(value) for value in close)
     price = meta.get("regularMarketPrice")

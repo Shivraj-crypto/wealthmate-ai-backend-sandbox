@@ -6,6 +6,16 @@ from fastapi import HTTPException
 from yahooquery import Ticker
 
 
+YAHOO_SYMBOL = re.compile(
+    r"[A-Z.-]+|[A-Z0-9-]+(?:[.-][A-Z0-9-]+)*\.[A-Z]+|\^[A-Z0-9]+(?:-[A-Z0-9]+)*|[A-Z0-9]+[A-Z0-9.-]*=F"
+)
+MAX_QUOTE_BATCH = 25
+
+
+class YahooQuoteRateLimit(RuntimeError):
+    pass
+
+
 def normalize_symbols(symbols):
 
     if isinstance(symbols, str):
@@ -25,11 +35,11 @@ def normalize_symbols(symbols):
     if not cleaned_symbols:
         raise HTTPException(400, "No symbols provided")
 
-    if len(cleaned_symbols) > 25:
-        raise HTTPException(400, "Too many symbols (max 25)")
+    if len(cleaned_symbols) > MAX_QUOTE_BATCH:
+        raise HTTPException(400, f"Too many symbols (max {MAX_QUOTE_BATCH})")
 
     for symbol in cleaned_symbols:
-        if not re.match(r"^[A-Z.-]+$", symbol):
+        if not YAHOO_SYMBOL.fullmatch(symbol):
             raise HTTPException(
                 400,
                 f"Invalid symbol format: {symbol}"
@@ -39,38 +49,47 @@ def normalize_symbols(symbols):
 
 
 def format_quote(quote):
+    raw_fields = (
+        "regularMarketPrice", "regularMarketChangePercent", "regularMarketTime",
+    )
+    result = {key: quote.get(key) for key in ("symbol", "shortName", "currency", "marketState", "quoteType")}
+    for key in raw_fields:
+        value = quote.get(key)
+        result[key] = value.get("raw") if isinstance(value, dict) else value
+    return result
 
-    return {
-        "symbol": quote.get("symbol"),
-        "shortName": quote.get("shortName"),
-        "regularMarketPrice": quote.get("regularMarketPrice"),
-        "regularMarketChangePercent": quote.get(
-            "regularMarketChangePercent"
-        ),
-        "currency": quote.get("currency"),
-        "marketState": quote.get("marketState"),
-    }
+
+def _is_rate_limited(response):
+    if isinstance(response, dict):
+        response = response.get("error")
+    if response is None:
+        return False
+    message = str(response).casefold()
+    return "too many requests" in message or "http 429" in message or "rate limit" in message
 
 
 def get_formatted_quotes(symbols):
-
     symbols = normalize_symbols(symbols)
+    # Keep provider timestamps as epochs instead of yahooquery's local time strings.
+    try:
+        data = Ticker(symbols, formatted=True, timeout=10).price
+    except Exception as exc:
+        if getattr(getattr(exc, "response", None), "status_code", None) == 429 or _is_rate_limited(exc):
+            raise YahooQuoteRateLimit("Yahoo quote rate limit reached") from exc
+        raise
 
-    ticker = Ticker(symbols)
-    data = ticker.price
-
+    if _is_rate_limited(data):
+        raise YahooQuoteRateLimit("Yahoo quote rate limit reached")
     if not isinstance(data, dict):
         return []
 
     results = []
-
     for symbol in symbols:
         quote = data.get(symbol)
-
-        if quote:
-            quote["symbol"] = symbol
+        if _is_rate_limited(quote):
+            raise YahooQuoteRateLimit("Yahoo quote rate limit reached")
+        if isinstance(quote, dict) and quote.get("symbol") == symbol:
             results.append(format_quote(quote))
-
     return results
 
 
