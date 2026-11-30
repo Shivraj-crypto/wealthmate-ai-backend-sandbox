@@ -1,58 +1,83 @@
+"""Fetch one news page at a time from Massive and Marketaux."""
+
 import os
+from dataclasses import dataclass
+from datetime import timedelta
 
-import httpx
-
-from datetime import datetime, timedelta, timezone
-from dotenv import load_dotenv
-import json
-
-load_dotenv()
-
-MASSIVE_API_KEY = os.getenv("MASSIVE_API_KEY")
-
-NEWS_URL = "https://api.massive.com/v2/reference/news"
+import requests
 
 
-def fetch_latest_news(limit=100, hours=48):
+NEWS_FEED_SIZE = 100
 
-    if not MASSIVE_API_KEY:
-        raise RuntimeError("MASSIVE_API_KEY is missing from .env")
 
-    published_after = (
-        datetime.now(timezone.utc) - timedelta(hours=hours)
-    ).isoformat(timespec="seconds").replace("+00:00", "Z")
+@dataclass(frozen=True)
+class NewsProvider:
+    name: str
+    market: str
+    page_size: int
+    request_limit: int
+    request_window: timedelta
+    cooldown: timedelta
+    refresh_minutes: int
 
-    params = {
-        "published_utc.gte": published_after,
-        "sort": "published_utc",
-        "order": "desc",
-        "limit": min(limit, 1000)
-    }
-
-    headers = {
-        "Authorization": f"Bearer {MASSIVE_API_KEY}",
-        "Accept": "application/json"
-    }
-
-    with httpx.Client(timeout=30) as client:
-
-        response = client.get(
-            NEWS_URL,
-            params=params,
-            headers=headers
+    @property
+    def token(self):
+        return os.getenv(f"{self.name}_API_KEY") or (
+            os.getenv("MARKETAUX_API_TOKEN") if self.name == "MARKETAUX" else None
         )
 
-        response.raise_for_status()
 
-        data = response.json()
+PROVIDERS = {
+    "massive": NewsProvider("MASSIVE", "US", NEWS_FEED_SIZE, 1, timedelta(minutes=1), timedelta(minutes=5), 60),
+    "marketaux": NewsProvider("MARKETAUX", "IN", 3, 100, timedelta(hours=24), timedelta(minutes=2), 30),
+}
 
-    return data.get("results", [])
+
+class NewsProviderError(RuntimeError):
+    def __init__(self, message, response=None):
+        super().__init__(message)
+        self.response = response
 
 
-if __name__ == "__main__":
-
-    articles = fetch_latest_news()
-
-    print(f"Fetched {len(articles)} articles")
-
-    print(json.dumps(articles[0], indent=4))
+def fetch_news_page(client, provider, token, page, cutoff):
+    if provider.market == "US":
+        url = "https://api.massive.com/v2/reference/news"
+        params = {"sort": "published_utc", "order": "desc", "limit": provider.page_size}
+        headers = {"Authorization": f"Bearer {token}"}
+        results_key = "results"
+    else:
+        url = "https://api.marketaux.com/v1/news/all"
+        params = {
+            "api_token": token,
+            "countries": "in",
+            "language": "en",
+            "filter_entities": "true",
+            "must_have_entities": "true",
+            "limit": provider.page_size,
+            "page": page,
+            "published_before": cutoff.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        headers = {}
+        results_key = "data"
+    try:
+        response = client.get(
+            url, params=params, headers={"Accept": "application/json", **headers},
+            timeout=15, allow_redirects=False,
+        )
+    except requests.RequestException:
+        # A request exception can include Marketaux's query-string credential.
+        raise NewsProviderError("request failed") from None
+    if response.status_code != 200:
+        raise NewsProviderError(f"HTTP {response.status_code}", response)
+    try:
+        body = response.json()
+    except ValueError:
+        raise NewsProviderError("invalid JSON response") from None
+    if not isinstance(body, dict):
+        raise NewsProviderError("invalid response")
+    if results_key not in body and provider.market == "US" and body.get("count") == 0:
+        return []
+    rows = body.get(results_key)
+    if not isinstance(rows, list):
+        raise NewsProviderError("article list missing in the response")
+    return rows

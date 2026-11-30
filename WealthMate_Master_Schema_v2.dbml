@@ -319,13 +319,13 @@ Table analyst_consensus {
 // ============================================================
 
 Table news {
-  news_id int [pk, increment]
+  id int [pk, increment]
 
   provider varchar(30) [not null]
-  external_id varchar(150) [not null]
+  external_id varchar(128) [not null]
 
-  title varchar(500) [not null]
-  author varchar(200)
+  title text [not null]
+  author varchar
   description text
 
   article_url text [not null]
@@ -336,17 +336,18 @@ Table news {
   publisher_logo_url text
   publisher_favicon_url text
 
-  market varchar(10)
+  market varchar(10) [not null] // US, IN
   published_at timestamptz [not null]
-  fetched_at timestamptz [not null, default: `now()`]
+  fetched_at timestamptz [not null]
 
-  tickers jsonb
-  keywords jsonb
-  insights jsonb
+  tickers json
+  keywords json
+  insights json
 
   indexes {
     (provider, external_id) [unique]
     (published_at)
+    (market, published_at, id)
   }
 }
 
@@ -358,7 +359,7 @@ Table news {
 // ============================================================
 
 Table news_assets {
-  news_id int [not null, ref: > news.news_id]
+  news_id int [not null, ref: > news.id]
   asset_id int [not null, ref: > assets.id]
 
   sentiment varchar(20)                 // positive, negative, neutral
@@ -367,6 +368,16 @@ Table news_assets {
   indexes {
     (news_id, asset_id) [pk]
     (asset_id, news_id)
+  }
+}
+
+Table news_provider_requests {
+  id bigint [pk, increment]
+  provider varchar(30) [not null]
+  requested_at timestamptz [not null]
+
+  indexes {
+    (provider, requested_at)
   }
 }
 

@@ -17,7 +17,7 @@ MAX_BACKOFF = 3600
 BACKOFF_RESET = timedelta(hours=2)
 
 
-def _retry_until(error, now):
+def retry_after_deadline(error, now):
     deadlines = []
     while error is not None:
         response = getattr(error, "response", None)
@@ -46,7 +46,7 @@ def yahoo_paused():
 
 def pause_yahoo(error):
     now = datetime.now(timezone.utc)
-    retry_until = _retry_until(error, now)
+    retry_until = retry_after_deadline(error, now)
     with SessionLocal.begin() as db:
         db.execute(insert(IngestionProviderState).values(provider=YAHOO).on_conflict_do_nothing())
         state = db.get(IngestionProviderState, YAHOO, with_for_update=True)

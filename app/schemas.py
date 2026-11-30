@@ -3,6 +3,51 @@ from typing import Literal
 from pydantic import BaseModel
 
 
+NewsMarket = Literal["US", "IN"]
+
+
+class NewsPublisher(BaseModel):
+    name: str | None
+    homepage_url: str | None
+    logo_url: str | None
+    favicon_url: str | None
+
+
+class NewsAssetReference(BaseModel):
+    public_id: str
+    symbol: str
+    name: str
+    market: str
+    exchange: str
+    sentiment: str | None
+    sentiment_reasoning: str | None
+
+
+class NewsArticle(BaseModel):
+    id: int
+    external_id: str
+    provider: str
+    market: NewsMarket
+    title: str
+    author: str | None
+    description: str | None
+    article_url: str
+    image_url: str | None
+    publisher: NewsPublisher
+    published_at: datetime
+    tickers: list[str]
+    keywords: list[str]
+    related_assets: list[NewsAssetReference]
+
+
+class NewsPage(BaseModel):
+    items: list[NewsArticle]
+    page: int
+    limit: int
+    total: int
+    has_more: bool
+
+
 class ReferenceQuote(BaseModel):
     symbol: str | None
     currency: str | None

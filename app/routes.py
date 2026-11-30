@@ -2,17 +2,18 @@ from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import or_, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from .database import SessionLocal
 from .fixed_income import FIXED_INCOME, TREASURY_YIELDS
-from .models import Asset, AssetProviderSymbol, Bond, FnoFamily, IngestionProviderState
+from .models import Asset, AssetProviderSymbol, Bond, FnoFamily, IngestionProviderState, News, NewsAsset
 from .scheduler import INGESTION_LOCK_ID
-from .schemas import AssetChartResponse, AssetPriceResponse, FixedIncomeQuote
+from .schemas import AssetChartResponse, AssetPriceResponse, FixedIncomeQuote, NewsArticle, NewsMarket, NewsPage
 from .services.asset_history import CHART_RANGES, chart_history
 from .services.ingestion_throttle import YAHOO
 from .services.market_sessions import SESSION_CATEGORIES, quote_window
+from .services.news_service import NEWS_FEED_SIZE
 
 
 router = APIRouter()
@@ -24,6 +25,94 @@ def get_db():
 
 
 db_dependency_injection = Annotated[Session, Depends(get_db)]
+
+
+def _news_articles(db, articles):
+    related = {article.id: [] for article in articles}
+    if related:
+        rows = db.execute(
+            select(NewsAsset, Asset)
+            .join_from(NewsAsset, Asset, NewsAsset.asset_id == Asset.id)
+            .where(NewsAsset.news_id.in_(related))
+            .order_by(Asset.public_id)
+        )
+        for link, asset in rows:
+            related[link.news_id].append({
+                "public_id": asset.public_id, "symbol": asset.symbol, "name": asset.name,
+                "market": asset.market, "exchange": asset.exchange,
+                "sentiment": link.sentiment, "sentiment_reasoning": link.sentiment_reasoning,
+            })
+    return [{
+        "id": article.id, "external_id": article.external_id, "provider": article.provider,
+        "market": article.market, "title": article.title, "author": article.author,
+        "description": article.description, "article_url": article.article_url,
+        "image_url": article.image_url, "published_at": article.published_at,
+        "publisher": {
+            "name": article.publisher_name, "homepage_url": article.publisher_homepage_url,
+            "logo_url": article.publisher_logo_url, "favicon_url": article.publisher_favicon_url,
+        },
+        "tickers": [ticker for ticker in (article.tickers or []) if isinstance(ticker, str)],
+        "keywords": [keyword for keyword in (article.keywords or []) if isinstance(keyword, str)],
+        "related_assets": related[article.id],
+    } for article in articles]
+
+
+def _news_page(db, candidates, page, limit):
+    ids = candidates.subquery()
+    total = db.scalar(select(func.count()).select_from(ids))
+    offset = (page - 1) * limit
+    articles = db.scalars(
+        select(News).join_from(News, ids, ids.c.id == News.id)
+        .order_by(News.published_at.desc(), News.id.desc()).offset(offset).limit(limit)
+    ).all() if offset < total else []
+    return {
+        "items": _news_articles(db, articles), "page": page, "limit": limit,
+        "total": total, "has_more": offset + len(articles) < total,
+    }
+
+
+NewsPageNumber = Annotated[int, Query(ge=1)]
+NewsPageLimit = Annotated[int, Query(ge=1, le=NEWS_FEED_SIZE)]
+
+
+@router.get("/news", response_model=NewsPage)
+def market_news(
+    db: db_dependency_injection, market: NewsMarket | None = None,
+    page: NewsPageNumber = 1, limit: NewsPageLimit = 20,
+):
+    ranked = select(
+        News.id, func.row_number().over(
+            partition_by=News.market, order_by=(News.published_at.desc(), News.id.desc()),
+        ).label("position"),
+    )
+    if market:
+        ranked = ranked.where(News.market == market)
+    news = ranked.subquery()
+    return _news_page(db, select(news.c.id).where(news.c.position <= NEWS_FEED_SIZE), page, limit)
+
+
+@router.get("/news/{news_id}", response_model=NewsArticle)
+def news_detail(db: db_dependency_injection, news_id: int):
+    article = db.get(News, news_id)
+    if article is None:
+        raise HTTPException(status_code=404, detail="Article not found")
+    return _news_articles(db, [article])[0]
+
+
+@router.get("/assets/{public_id}/news", response_model=NewsPage)
+def asset_news(
+    db: db_dependency_injection, public_id: str,
+    page: NewsPageNumber = 1, limit: NewsPageLimit = 20,
+):
+    asset_id = db.scalar(select(Asset.id).where(Asset.public_id == public_id.strip().upper()))
+    if asset_id is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    candidates = (
+        select(News.id).join_from(News, NewsAsset, News.id == NewsAsset.news_id)
+        .where(NewsAsset.asset_id == asset_id)
+        .order_by(News.published_at.desc(), News.id.desc()).limit(NEWS_FEED_SIZE)
+    )
+    return _news_page(db, candidates, page, limit)
 
 
 def _quote_age(timestamp, now):

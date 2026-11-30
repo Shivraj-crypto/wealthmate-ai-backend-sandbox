@@ -13,6 +13,8 @@ from .services.derivative_ingestion import ingest_yahoo_derivatives
 from .services.history_ingestion import ingest_mfapi_history, ingest_yahoo_history
 from .services.market_price_ingestion import NEW_YORK
 from .services.mutual_fund_ingestion import INDIA, ingest_latest_navs
+from .services.news_ingestion import ingest_news
+from .services.news_service import PROVIDERS as NEWS_PROVIDERS
 from .services.stock_ingestion import ingest_bulk_prices
 
 
@@ -25,6 +27,7 @@ def _build_scheduler():
     scheduler = BackgroundScheduler(executors={
         "yahoo": ThreadPoolExecutor(1),
         "quotes": ThreadPoolExecutor(1),
+        "news": ThreadPoolExecutor(2),
     })
     scheduler.add_job(
         ingest_bulk_prices,
@@ -87,6 +90,14 @@ def _build_scheduler():
         max_instances=1,
         coalesce=True,
     )
+
+    for source, provider in NEWS_PROVIDERS.items():
+        if provider.token:
+            scheduler.add_job(
+                ingest_news, "interval", args=(source,), minutes=provider.refresh_minutes,
+                next_run_time=datetime.now(timezone.utc), id=f"news_{source}", executor="news",
+                max_instances=1, coalesce=True, misfire_grace_time=300, replace_existing=True,
+            )
 
     return scheduler
 

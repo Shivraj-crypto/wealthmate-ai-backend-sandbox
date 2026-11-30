@@ -284,7 +284,9 @@ class News(Base):
 
     id = Column(Integer, primary_key=True)
 
-    external_id = Column(String(128), unique=True, nullable=False, index=True)
+    provider = Column(String(30), nullable=False)
+    external_id = Column(String(128), nullable=False)
+    market = Column(String(10), nullable=False)
 
     title = Column(Text, nullable=False)
     author = Column(String)
@@ -306,7 +308,35 @@ class News(Base):
     insights = Column(JSON, default=list)
 
 
-# 5. NEWS STOCKS JUNCTION TABLE
+    __table_args__ = (
+        UniqueConstraint("provider", "external_id", name="uq_news_provider_external_id"),
+        CheckConstraint("market IN ('US', 'IN')", name="ck_news_market"),
+        Index("ix_news_market_published_id", "market", published_at.desc(), id.desc()),
+    )
+
+
+class NewsAsset(Base):
+    __tablename__ = "news_assets"
+
+    news_id = Column(Integer, ForeignKey("news.id", ondelete="CASCADE"), primary_key=True)
+    asset_id = Column(Integer, ForeignKey("assets.id", ondelete="CASCADE"), primary_key=True)
+    sentiment = Column(String(20))
+    sentiment_reasoning = Column(Text)
+
+    __table_args__ = (Index("ix_news_assets_asset_id_news_id", "asset_id", "news_id"),)
+
+
+class NewsProviderRequest(Base):
+    __tablename__ = "news_provider_requests"
+
+    id = Column(BigInteger, primary_key=True)
+    provider = Column(String(30), nullable=False)
+    requested_at = Column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_news_provider_requests_provider_time", "provider", "requested_at"),)
+
+
+# 5. LEGACY NEWS STOCKS JUNCTION TABLE
 
 class NewsStock(Base):
     __tablename__ = "news_stocks"
