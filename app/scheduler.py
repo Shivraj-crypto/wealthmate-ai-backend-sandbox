@@ -4,7 +4,7 @@ from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from .services.bond_ingestion import MARKETS as BOND_MARKETS, ingest_bond_prices
-from .services.derivative_ingestion import ingest_nse_derivatives, ingest_yahoo_derivatives
+from .services.derivative_ingestion import ingest_yahoo_derivatives
 from .services.history_ingestion import ingest_mfapi_history, ingest_yahoo_history
 from .services.market_price_ingestion import NEW_YORK
 from .services.mutual_fund_ingestion import INDIA, ingest_latest_navs
@@ -58,17 +58,6 @@ def start_scheduler():
         replace_existing=True,
     )
 
-    scheduler.add_job(
-        ingest_nse_derivatives,
-        "cron",
-        day_of_week="mon-fri",
-        hour=18,
-        minute=30,
-        timezone=INDIA,
-        id="india_derivatives",
-        replace_existing=True,
-    )
-
     for interval, minutes, limit in (("5m", 15, 75), ("1d", 30, 50)):
         scheduler.add_job(
             ingest_yahoo_history,
@@ -82,19 +71,6 @@ def start_scheduler():
             coalesce=True,
             misfire_grace_time=1800,
         )
-
-    scheduler.add_job(
-        ingest_yahoo_history,
-        "interval",
-        kwargs={"interval": "1d", "limit": 25, "options_only": True},
-        hours=1,
-        id="us_option_history",
-        replace_existing=True,
-        max_instances=1,
-        executor="yahoo",
-        coalesce=True,
-        misfire_grace_time=1800,
-    )
 
     scheduler.add_job(
         ingest_mfapi_history,

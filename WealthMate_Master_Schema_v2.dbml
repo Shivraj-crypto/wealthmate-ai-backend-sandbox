@@ -209,11 +209,10 @@ Table bonds {
 
 
 // ============================================================
-// 8. FUTURES AND OPTIONS FAMILIES AND CONTRACTS
-// A family represents a catalog item such as FUTURES-OPTIONS:NIFTY.
-// Families use category FNO_FAMILY and have no tradeable quote.
-// An underlying may be unresolved at import. Resolve it before adding contracts.
-// Each actual FUTURE or OPTION has its own asset row and belongs to a family.
+// 8. FUTURES AND OPTIONS FAMILIES
+// The live catalog contains 15 Indian and 15 U.S. F&O families.
+// Each family can link to an underlying. U.S. futures can carry a rolling reference.
+// The FNO: namespace for generated individual contracts is reserved.
 // ============================================================
 
 Table fno_families {
@@ -363,7 +362,7 @@ Table news_assets {
 
 // ============================================================
 // 13. SHARED HISTORICAL PRICE DATA
-// Used by all supported asset categories, including F&O contracts.
+// Used by supported asset categories and continuous futures references.
 // ============================================================
 
 Table history {
@@ -837,7 +836,8 @@ Table user_feature_usage {
 // - assets.category must be one of the supported categories.
 // - Quote statuses are PENDING, AVAILABLE, STALE, ERROR, and NOT_APPLICABLE.
 //   AVAILABLE and STALE require a price. PENDING and NOT_APPLICABLE require
-//   NULL quote fields. FNO_FAMILY uses NOT_APPLICABLE and cannot have candles.
+//   NULL quote fields. FNO_FAMILY uses NOT_APPLICABLE. A rolling futures
+//   reference can have its own series in history.
 // - A primary provider alias must be active. Use a partial unique index on
 //   (asset_id, provider) WHERE is_active AND is_primary.
 // - Enforce family and contract categories against assets and require a resolved

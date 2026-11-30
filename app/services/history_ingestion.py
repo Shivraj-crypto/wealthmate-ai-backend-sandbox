@@ -4,7 +4,7 @@ import argparse
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Event
 from time import sleep
 from urllib.error import HTTPError, URLError
@@ -13,9 +13,9 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from ..database import SessionLocal
-from ..models import Asset, AssetProviderSymbol, FnoContract, FnoFamily, HistorySync
-from .asset_history import daily_point, save_history, save_history_rows
-from .market_price_ingestion import INDIA, NEW_YORK, decimal_value, fetch_nse_session, price_value, request_json
+from ..models import Asset, AssetProviderSymbol, FnoFamily, HistorySync
+from .asset_history import daily_point, save_history
+from .market_price_ingestion import INDIA, decimal_value, price_value, request_json
 from .mutual_fund_ingestion import MFAPI_URL
 from .stock_ingestion import (
     BATCH_COOLDOWN_SECONDS, REQUEST_SPACING_SECONDS, YAHOO_HISTORY_PERIODS,
@@ -29,19 +29,10 @@ HISTORY_DOWNLOAD_WORKERS = 4
 HISTORY_REQUEST_SPACING_SECONDS = 0.25
 
 
-def _targets(provider, interval, public_ids, limit, *, options_only=False, unchecked_only=False):
+def _targets(provider, interval, public_ids, limit, *, unchecked_only=False):
     mapping = AssetProviderSymbol
     with SessionLocal() as db:
-        options = (
-            select(Asset, Asset.symbol)
-            .join(FnoContract, FnoContract.asset_id == Asset.id)
-            .where(Asset.market == "US", Asset.category == "OPTION", Asset.exchange == "OPRA")
-        )
-        if options_only:
-            if not public_ids:
-                options = options.where(FnoContract.expiry_date >= datetime.now(NEW_YORK).date())
-            queries = [options]
-        elif provider == "YAHOO":
+        if provider == "YAHOO":
             query = _yfinance_mappings(Asset, mapping.provider_symbol).order_by(mapping.is_primary.desc(), mapping.id)
             if interval == "5m":
                 query = query.where(Asset.category != "MUTUAL_FUND")
@@ -51,9 +42,6 @@ def _targets(provider, interval, public_ids, limit, *, options_only=False, unche
                 .where(Asset.market == "US", FnoFamily.reference_symbol.is_not(None))
             )
             queries = [query, references]
-            # Exact option history can be requested for a contract without queueing every strike.
-            if public_ids:
-                queries.append(options)
         else:
             queries = [
                 select(Asset, mapping.provider_symbol)
@@ -111,7 +99,7 @@ def _record(asset, provider, symbol, interval, points, observed_at, complete):
 
 
 def _yahoo_points(asset, symbol, frame, metadata, observed_at, interval):
-    expected = {"FNO_FAMILY": "FUTURE", "OPTION": "OPTION"}.get(asset.category)
+    expected = "FUTURE" if asset.category == "FNO_FAMILY" else None
     divisor = yahoo_price_divisor(asset, symbol, metadata, expected_type=expected)
     if frame.empty or frame.index.tz is None:
         return []
@@ -136,13 +124,13 @@ def _yahoo_points(asset, symbol, frame, metadata, observed_at, interval):
     return points
 
 
-def ingest_yahoo_history(interval="1d", limit=None, public_ids=(), *, options_only=False, unchecked_only=False):
+def ingest_yahoo_history(interval="1d", limit=None, public_ids=(), *, unchecked_only=False):
     import yfinance as yf
     from yfinance.exceptions import YFException, YFPricesMissingError, YFRateLimitError
 
     yf.config.debug.hide_exceptions = False
     targets = _targets(
-        "YAHOO", interval, public_ids, limit, options_only=options_only, unchecked_only=unchecked_only,
+        "YAHOO", interval, public_ids, limit, unchecked_only=unchecked_only,
     )
     stopped = Event()
 
@@ -161,7 +149,7 @@ def ingest_yahoo_history(interval="1d", limit=None, public_ids=(), *, options_on
             try:
                 frame = ticker.history(period=period, **options)
             except YFPricesMissingError:
-                if interval != "5m" or period != "5d" or asset.category == "OPTION":
+                if interval != "5m" or period != "5d":
                     raise
                 frame = ticker.history(period="1mo", **options)
             points = _yahoo_points(asset, symbol, frame, ticker.get_history_metadata(), observed_at, interval)
@@ -238,63 +226,9 @@ def ingest_mfapi_history(limit=None, public_ids=()):
     return saved == len(targets)
 
 
-def ingest_nse_history(days, public_ids=()):
-    query = (
-        select(Asset.id, Asset.symbol)
-        .join(FnoContract, FnoContract.asset_id == Asset.id)
-        .where(Asset.market == "IN", Asset.exchange == "NSE", Asset.category.in_(("OPTION", "FUTURE")))
-    )
-    if public_ids:
-        query = query.where(Asset.public_id.in_(public_ids))
-    with SessionLocal() as db:
-        contracts = {symbol: asset_id for asset_id, symbol in db.execute(query)}
-    if not contracts:
-        return True
-
-    observed_at = datetime.now(timezone.utc)
-    local_time = observed_at.astimezone(INDIA)
-    latest_report = local_time.date() - timedelta(days=local_time.hour < 18)
-    written = 0
-    for offset in range(days):
-        session = latest_report - timedelta(days=offset)
-        if session.weekday() >= 5:
-            continue
-        sleep(REQUEST_SPACING_SECONDS)
-        try:
-            report = fetch_nse_session("derivatives", session)
-        except (HTTPError, URLError, OSError, ValueError) as exc:
-            logger.warning("NSE chart history for %s: %s", session, exc)
-            return False
-        points = {}
-        for row in report:
-            if row.get("TradDt") != session.isoformat() or row.get("FinInstrmTp") not in ("IDO", "STO", "IDF", "STF"):
-                continue
-            expiry_text = row.get("FininstrmActlXpryDt") or row.get("XpryDt") or ""
-            try:
-                expiry = date.fromisoformat(expiry_text)
-            except ValueError:
-                continue
-            asset_id = contracts.get(f"{row.get('TckrSymb')}:{row.get('FinInstrmId')}:{expiry}")
-            close = price_value(row.get("ClsPric"))
-            if asset_id is None or close is None:
-                continue
-            points[asset_id] = {
-                "asset_id": asset_id, "provider": "NSE_FNO", "interval": "1d", "observed_at": observed_at,
-                **daily_point(session, close, INDIA),
-                **{field: price_value(row.get(key)) for field, key in (
-                    ("open", "OpnPric"), ("high", "HghPric"), ("low", "LwPric"),
-                )},
-            }
-        with SessionLocal.begin() as db:
-            written += save_history_rows(db, [points[asset_id] for asset_id in sorted(points)])
-    logger.info("NSE derivative chart history: %s daily observations written", written)
-    return True
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", choices=("yahoo", "options", "mfapi", "nse"))
-    parser.add_argument("--days", type=int, default=30, help="Calendar days to scan for NSE contract history")
+    parser.add_argument("source", choices=("yahoo", "mfapi"))
     parser.add_argument("public_ids", nargs="*")
     parser.add_argument("--interval", choices=("1d", "5m", "both"))
     parser.add_argument("--limit", type=int)
@@ -302,20 +236,15 @@ def main():
     args = parser.parse_intermixed_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
-    if args.days < 1:
-        parser.error("--days must be positive")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     public_ids = tuple(value.upper() for value in args.public_ids)
-    if args.source == "nse":
-        return 0 if ingest_nse_history(args.days, public_ids) else 1
     if args.source == "mfapi":
         return 0 if ingest_mfapi_history(args.limit, public_ids) else 1
-    options_only = args.source == "options"
-    requested = args.interval or ("1d" if options_only else "both")
+    requested = args.interval or "both"
     intervals = ("1d", "5m") if requested == "both" else (requested,)
     return 0 if all(
         ingest_yahoo_history(
-            interval, args.limit, public_ids, options_only=options_only, unchecked_only=args.unchecked_only,
+            interval, args.limit, public_ids, unchecked_only=args.unchecked_only,
         )
         for interval in intervals
     ) else 1

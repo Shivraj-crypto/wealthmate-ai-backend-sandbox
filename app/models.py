@@ -97,6 +97,10 @@ class Asset(Base):
             "upper(category) <> 'FNO_FAMILY' OR quote_status = 'NOT_APPLICABLE'",
             name="ck_assets_family_quote_status",
         ),
+        CheckConstraint(
+            "NOT (upper(category) IN ('FUTURE', 'OPTION') AND public_id LIKE 'FNO:%')",
+            name="ck_assets_no_generated_fno_contracts",
+        ),
     )
 
 

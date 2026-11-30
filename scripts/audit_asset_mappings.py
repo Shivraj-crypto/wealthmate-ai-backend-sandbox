@@ -92,11 +92,11 @@ def choose_mapping(item):
         return "INDIA_GSEC", ticker, "BOND_PRICE", "Confirm a licensed ISIN-level source."
     if kind == "futures-options":
         if market == "india":
-            return "NSE_FNO", ticker, "CONTRACT_FAMILY", "Resolve the underlying and fetch contracts separately."
+            return "NSE_FNO", ticker, "CONTRACT_FAMILY", "Catalog family linked to its underlying."
         if ticker.endswith("-OPTIONS"):
             root = ticker.removesuffix("-OPTIONS")
-            return "YAHOO", OPTION_UNDERLYINGS.get(root, root), "OPTION_CHAIN", "Query the underlying's options chain, not its spot price."
-        return "YAHOO", ticker + "=F", "CONTINUOUS_FUTURES", "Continuous proxy; individual contracts have separate identities."
+            return "YAHOO", OPTION_UNDERLYINGS.get(root, root), "OPTION_CHAIN", "Catalog family linked to its underlying."
+        return "YAHOO", ticker + "=F", "CONTINUOUS_FUTURES", "Continuous futures reference for the catalog family."
     if kind == "commodities":
         return "YAHOO", ticker + "=F", "CONTINUOUS_FUTURES", "Benchmark futures proxy."
     if kind == "crypto":
