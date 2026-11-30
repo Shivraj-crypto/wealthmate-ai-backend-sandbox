@@ -1,28 +1,30 @@
 from datetime import date, datetime
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
 
 
-class StockResponse(BaseModel):
+class ReferenceQuote(BaseModel):
+    symbol: str | None
+    currency: str | None
+    price: float
+    quote_timestamp: datetime | None
+
+
+class AssetPriceResponse(BaseModel):
     id: int
+    public_id: str
     symbol: str
     name: str
+    category: str
+    market: str
+    exchange: str
     currency: str
-    market_state: str | None = None
-    current_price: float
-    current_change_percent: float | None = None
-    price_updated_at: datetime
-
-    model_config = ConfigDict(from_attributes=True)
-
-
-class HistoricalPriceResponse(BaseModel):
-    id: int
-    stock_id: int
-    price: float
-    recorded_at: datetime
-    interval: str
-
-    model_config = ConfigDict(from_attributes=True)
+    market_state: str | None
+    quote_status: str
+    current_price: float | None
+    current_change_percent: float | None
+    price_updated_at: datetime | None
+    quote_timestamp: datetime | None
+    reference_quote: ReferenceQuote | None
 
 
 class ChartPoint(BaseModel):
