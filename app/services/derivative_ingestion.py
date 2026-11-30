@@ -9,8 +9,10 @@ from sqlalchemy.dialects.postgresql import insert
 
 from ..database import SessionLocal
 from ..models import Asset, FnoFamily
+from .ingestion_throttle import pause_yahoo, yahoo_paused
 from .market_price_ingestion import price_value, quote_timestamp
 from .stock_ingestion import REQUEST_SPACING_SECONDS
+from .yahoo_service import YAHOO_HISTORY_SESSION, YahooQuoteRateLimit
 
 
 logger = logging.getLogger(__name__)
@@ -112,12 +114,14 @@ def ingest_yahoo_derivatives():
     for index, (root, family_id) in enumerate(benchmarks):
         if index:
             sleep(REQUEST_SPACING_SECONDS)
+        if yahoo_paused():
+            break
         symbol = root + "=F"
         try:
-            _yahoo_future_reference(family_id, symbol, yf.Ticker(symbol))
+            _yahoo_future_reference(family_id, symbol, yf.Ticker(symbol, session=YAHOO_HISTORY_SESSION))
             updated += 1
-        except YFRateLimitError:
-            logger.warning("Yahoo rate limited the futures reference refresh at %s", symbol)
+        except (YFRateLimitError, YahooQuoteRateLimit) as exc:
+            pause_yahoo(exc)
             break
         except (YFException, ValueError, TypeError, OSError) as exc:
             logger.warning("%s: %s", symbol, exc)

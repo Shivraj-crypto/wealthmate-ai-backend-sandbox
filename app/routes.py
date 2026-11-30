@@ -1,13 +1,17 @@
+from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
 from .database import SessionLocal
-from .models import Asset, AssetProviderSymbol, FnoFamily
+from .models import Asset, AssetProviderSymbol, FnoFamily, IngestionProviderState
+from .scheduler import INGESTION_LOCK_ID
 from .schemas import AssetChartResponse, AssetPriceResponse
 from .services.asset_history import CHART_RANGES, chart_history
+from .services.ingestion_throttle import YAHOO
+from .services.market_sessions import SESSION_CATEGORIES, quote_window
 
 
 router = APIRouter()
@@ -19,6 +23,56 @@ def get_db():
 
 
 db_dependency_injection = Annotated[Session, Depends(get_db)]
+
+
+def _quote_age(timestamp, now):
+    return max(0, int((now - timestamp).total_seconds())) if timestamp is not None else None
+
+
+@router.get("/health/ingestion")
+def ingestion_health(db: db_dependency_injection):
+    now = datetime.now(timezone.utc)
+    state = db.get(IngestionProviderState, YAHOO)
+    worker_active = db.scalar(text("""
+        SELECT EXISTS (
+            SELECT 1 FROM pg_locks
+            WHERE locktype = 'advisory' AND granted AND classid = 0 AND objid = :key
+              AND objsubid = 1 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+        )
+    """), {"key": INGESTION_LOCK_ID})
+
+    fresh = stale = missing = 0
+    mappings = db.execute(
+        select(Asset.market, Asset.exchange, Asset.category, Asset.quote_timestamp, AssetProviderSymbol.provider_symbol)
+        .join_from(Asset, AssetProviderSymbol, AssetProviderSymbol.asset_id == Asset.id)
+        .where(
+            AssetProviderSymbol.provider == YAHOO,
+            AssetProviderSymbol.is_primary.is_(True),
+            AssetProviderSymbol.is_active.is_(True),
+            Asset.category.in_(SESSION_CATEGORIES | {"CRYPTO"}),
+        )
+    )
+    for market, exchange, category, timestamp, symbol in mappings:
+        active, _ = quote_window(market, exchange, category, symbol, now)
+        if not active:
+            continue
+        age = _quote_age(timestamp, now)
+        if age is None:
+            missing += 1
+        elif age > 120:
+            stale += 1
+        else:
+            fresh += 1
+
+    return {
+        "observed_at": now,
+        "worker_active": bool(worker_active),
+        "yahoo_rate_limited": bool(state and state.paused_until and state.paused_until > now),
+        "yahoo_rate_limit_count": state.rate_limit_count if state else 0,
+        "yahoo_last_rate_limited_at": state.last_rate_limited_at if state else None,
+        "yahoo_paused_until": state.paused_until if state else None,
+        "active_market_quotes": {"fresh": fresh, "older_than_120s": stale, "missing": missing},
+    }
 
 
 @router.get("/stocks_price", response_model=AssetPriceResponse)
@@ -50,6 +104,7 @@ def get_asset_price(
             })
         asset = matches[0]
 
+    now = datetime.now(timezone.utc)
     reference_quote = None
     if asset.category == "FNO_FAMILY":
         family = db.get(FnoFamily, asset.id)
@@ -59,6 +114,7 @@ def get_asset_price(
                 "currency": family.reference_currency,
                 "price": family.reference_price,
                 "quote_timestamp": family.reference_quote_at,
+                "quote_age_seconds": _quote_age(family.reference_quote_at, now),
             }
 
     return {
@@ -76,6 +132,7 @@ def get_asset_price(
         "current_change_percent": asset.change_percent / 100 if asset.change_percent is not None else None,
         "price_updated_at": asset.ingested_at,
         "quote_timestamp": asset.quote_timestamp,
+        "quote_age_seconds": _quote_age(asset.quote_timestamp, now),
         "reference_quote": reference_quote,
     }
 

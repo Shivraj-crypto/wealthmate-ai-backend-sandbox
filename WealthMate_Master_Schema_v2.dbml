@@ -82,6 +82,7 @@ Table asset_provider_symbols {
 
   is_primary boolean [not null, default: false]
   is_active boolean [not null, default: true]
+  last_polled_session_close timestamptz
 
   created_at timestamptz [not null, default: `now()`]
   updated_at timestamptz [not null, default: `now()`]
@@ -91,6 +92,15 @@ Table asset_provider_symbols {
     (asset_id, provider, is_active)
     // PostgreSQL partial unique index: (asset_id, provider) WHERE is_active AND is_primary.
   }
+}
+
+
+Table ingestion_provider_state {
+  provider varchar(30) [pk]
+  paused_until timestamptz
+  last_rate_limited_at timestamptz
+  rate_limit_count bigint [not null, default: 0]
+  backoff_seconds int [not null, default: 0]
 }
 
 

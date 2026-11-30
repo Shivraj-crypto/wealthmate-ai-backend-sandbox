@@ -2,8 +2,10 @@ import re
 
 from datetime import datetime, timezone
 
+from curl_cffi.requests import Session as CurlSession
 from fastapi import HTTPException
 from yahooquery import Ticker
+from yahooquery.session_management import setup_session
 
 
 YAHOO_SYMBOL = re.compile(
@@ -14,7 +16,23 @@ BULK_QUOTE_BATCH = 250
 
 
 class YahooQuoteRateLimit(RuntimeError):
-    pass
+    def __init__(self, message, response=None):
+        super().__init__(message)
+        self.response = response
+
+
+class YahooSession(CurlSession):
+    """Keep the original 429 response before the Yahoo clients decode or retry it."""
+
+    def request(self, method, url, **kwargs):
+        response = super().request(method, url, **kwargs)
+        if response.status_code == 429:
+            raise YahooQuoteRateLimit("Yahoo quote rate limit reached", response)
+        return response
+
+
+# yfinance uses a shared client internally, including across history download threads.
+YAHOO_HISTORY_SESSION = YahooSession(impersonate="chrome")
 
 
 def normalize_symbols(symbols):
@@ -102,7 +120,11 @@ def get_bulk_quotes(symbols):
     if len(symbols) > BULK_QUOTE_BATCH:
         raise ValueError("Yahoo quote batch is too large")
     try:
-        data = Ticker(symbols, formatted=False, timeout=10).quotes
+        with YahooSession(impersonate="chrome", timeout=10) as session:
+            setup_session(session)
+            data = Ticker(symbols, formatted=False, session=session).quotes
+    except YahooQuoteRateLimit:
+        raise
     except Exception as exc:
         if getattr(getattr(exc, "response", None), "status_code", None) == 429 or _is_rate_limited(exc):
             raise YahooQuoteRateLimit("Yahoo quote rate limit reached") from exc

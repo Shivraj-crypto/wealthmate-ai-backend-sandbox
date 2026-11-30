@@ -15,13 +15,14 @@ from sqlalchemy.dialects.postgresql import insert
 from ..database import SessionLocal
 from ..models import Asset, AssetProviderSymbol, FnoFamily, HistorySync
 from .asset_history import INTRADAY_INTERVAL_MINUTES, daily_point, save_history
+from .ingestion_throttle import pause_yahoo, yahoo_paused
 from .market_price_ingestion import INDIA, decimal_value, price_value, request_json
 from .mutual_fund_ingestion import MFAPI_URL
 from .stock_ingestion import (
     BATCH_COOLDOWN_SECONDS, REQUEST_SPACING_SECONDS, YAHOO_HISTORY_PERIODS,
     _yfinance_mappings, yahoo_bar_price, yahoo_price_divisor,
 )
-from .yahoo_service import MAX_QUOTE_BATCH
+from .yahoo_service import MAX_QUOTE_BATCH, YAHOO_HISTORY_SESSION, YahooQuoteRateLimit
 
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,8 @@ def ingest_yahoo_history(interval="1d", limit=None, public_ids=(), *, unchecked_
     import yfinance as yf
     from yfinance.exceptions import YFException, YFPricesMissingError, YFRateLimitError
 
+    if yahoo_paused():
+        return False
     yf.config.debug.hide_exceptions = False
     targets = _targets(
         "YAHOO", interval, public_ids, limit, unchecked_only=unchecked_only,
@@ -136,7 +139,8 @@ def ingest_yahoo_history(interval="1d", limit=None, public_ids=(), *, unchecked_
     stopped = Event()
 
     def download(asset, symbol, check):
-        if stopped.is_set():
+        if stopped.is_set() or yahoo_paused():
+            stopped.set()
             return None
         observed_at = datetime.now(timezone.utc)
         full = interval == "1d" and (check is None or not check.backfilled)
@@ -145,7 +149,7 @@ def ingest_yahoo_history(interval="1d", limit=None, public_ids=(), *, unchecked_
             else YAHOO_HISTORY_PERIODS.get(symbol, "5d")
         )
         try:
-            ticker = yf.Ticker(symbol)
+            ticker = yf.Ticker(symbol, session=YAHOO_HISTORY_SESSION)
             options = {"interval": interval, "auto_adjust": False, "actions": False, "timeout": 10}
             try:
                 frame = ticker.history(period=period, **options)
@@ -154,9 +158,9 @@ def ingest_yahoo_history(interval="1d", limit=None, public_ids=(), *, unchecked_
                     raise
                 frame = ticker.history(period="1mo", **options)
             points = _yahoo_points(asset, symbol, frame, ticker.get_history_metadata(), observed_at, interval)
-        except YFRateLimitError:
+        except (YFRateLimitError, YahooQuoteRateLimit) as exc:
             stopped.set()
-            logger.warning("Yahoo rate limited %s history at %s", interval, symbol)
+            pause_yahoo(exc)
             return None
         except (YFException, KeyError, TypeError, ValueError, OSError) as exc:
             logger.warning("%s %s chart: %s", symbol, interval, exc)

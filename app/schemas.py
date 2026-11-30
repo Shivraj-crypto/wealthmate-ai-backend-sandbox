@@ -7,6 +7,7 @@ class ReferenceQuote(BaseModel):
     currency: str | None
     price: float
     quote_timestamp: datetime | None
+    quote_age_seconds: int | None
 
 
 class AssetPriceResponse(BaseModel):
@@ -24,6 +25,7 @@ class AssetPriceResponse(BaseModel):
     current_change_percent: float | None
     price_updated_at: datetime | None
     quote_timestamp: datetime | None
+    quote_age_seconds: int | None
     reference_quote: ReferenceQuote | None
 
 

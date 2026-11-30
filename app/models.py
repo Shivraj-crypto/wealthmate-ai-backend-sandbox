@@ -150,6 +150,7 @@ class AssetProviderSymbol(Base):
     provider_exchange = Column(String(50), nullable=False, server_default="UNKNOWN")
     is_primary = Column(Boolean, nullable=False, server_default=false())
     is_active = Column(Boolean, nullable=False, server_default=true())
+    last_polled_session_close = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(),
@@ -170,6 +171,16 @@ class AssetProviderSymbol(Base):
             postgresql_where=text("is_active AND is_primary"),
         ),
     )
+
+
+class IngestionProviderState(Base):
+    __tablename__ = "ingestion_provider_state"
+
+    provider = Column(String(30), primary_key=True)
+    paused_until = Column(DateTime(timezone=True))
+    last_rate_limited_at = Column(DateTime(timezone=True))
+    rate_limit_count = Column(BigInteger, nullable=False, server_default="0")
+    backoff_seconds = Column(Integer, nullable=False, server_default="0")
 
 
 class Bond(Base):

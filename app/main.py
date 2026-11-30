@@ -1,3 +1,4 @@
+from asyncio import to_thread
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, status
@@ -6,15 +7,13 @@ from . import routes
 from .scheduler import start_scheduler, stop_scheduler
 
 
-#contect_manager_ch
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-
-    start_scheduler()
-
-    yield
-
-    stop_scheduler()
+    handle = start_scheduler()
+    try:
+        yield
+    finally:
+        await to_thread(stop_scheduler, handle)
 
 
 app = FastAPI(lifespan=lifespan)

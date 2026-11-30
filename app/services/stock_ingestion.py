@@ -5,7 +5,7 @@ import logging
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from math import isclose
-from time import monotonic, sleep
+from time import sleep
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import or_, select, update
@@ -14,15 +14,19 @@ from sqlalchemy.orm import Session, aliased
 from ..database import SessionLocal
 from ..models import Asset, AssetProviderSymbol, FnoFamily, HistoricalPrice, Stock
 from .asset_history import quote_point, save_history_rows
+from .ingestion_throttle import pause_yahoo, yahoo_paused
 from .market_price_ingestion import MASSIVE, NEW_YORK, decimal_value, price_value, quote_timestamp
+from .market_sessions import quote_window
 from .stock_symbols import get_stock_symbols
-from .yahoo_service import BULK_QUOTE_BATCH, MAX_QUOTE_BATCH, YahooQuoteRateLimit, get_bulk_quotes, get_historical_prices
+from .yahoo_service import (
+    BULK_QUOTE_BATCH, MAX_QUOTE_BATCH, YAHOO_HISTORY_SESSION, YahooQuoteRateLimit,
+    get_bulk_quotes, get_historical_prices,
+)
 
 
 logger = logging.getLogger(__name__)
 REQUEST_SPACING_SECONDS = 0.5
 BATCH_COOLDOWN_SECONDS = 8
-_bulk_paused_until = 0.0
 # The USD Fairfax listing can go several sessions without trading.
 YAHOO_HISTORY_PERIODS = {"FFH-U.TO": "1mo"}
 YAHOO_INSTRUMENT_TYPES = {
@@ -187,7 +191,7 @@ def _replaces_massive_close(asset, timestamp, checked_at, matches_daily_close):
     )
 
 
-def _save_current_prices(results, *, bulk=False):
+def _save_current_prices(results, *, bulk=False, close_checks=None):
     counts = Counter()
     if not results:
         return counts
@@ -228,6 +232,11 @@ def _save_current_prices(results, *, bulk=False):
             # Oldest checks run first so the next scheduled pass resumes after an interrupted batch.
             if not bulk:
                 mapping.updated_at = checked_at
+            close = close_checks.get(mapping.id) if close_checks else None
+            if close is not None and (
+                mapping.last_polled_session_close is None or close > mapping.last_polled_session_close
+            ):
+                mapping.last_polled_session_close = close
             if metadata is None or (not bulk and history is None):
                 counts["unavailable"] += 1
                 continue
@@ -303,7 +312,10 @@ def _save_current_prices(results, *, bulk=False):
 
 def _quote_mappings(public_ids):
     mapping = AssetProviderSymbol
-    query = _yfinance_mappings(Asset.id, Asset.public_id, mapping.id.label("mapping_id"), mapping.provider_symbol)
+    query = _yfinance_mappings(
+        Asset.id, Asset.public_id, Asset.market, Asset.exchange, Asset.category,
+        mapping.id.label("mapping_id"), mapping.provider_symbol, mapping.last_polled_session_close,
+    )
     if public_ids:
         query = query.where(Asset.public_id.in_(public_ids))
     with SessionLocal() as db:
@@ -359,12 +371,23 @@ def _save_futures_quotes(targets, quotes):
     return counts
 
 
-def ingest_bulk_prices(public_ids=(), limit=None):
-    global _bulk_paused_until
-    if monotonic() < _bulk_paused_until:
+def ingest_bulk_prices(public_ids=(), limit=None, *, market_hours=False):
+    if yahoo_paused():
         return False
 
     ordinary = _quote_mappings(public_ids)
+    close_checks = {}
+    if market_hours:
+        now = datetime.now(timezone.utc)
+        eligible = []
+        for row in ordinary:
+            active, close = quote_window(row.market, row.exchange, row.category, row.provider_symbol, now)
+            if active:
+                eligible.append(row)
+            elif close and (row.last_polled_session_close is None or row.last_polled_session_close < close):
+                eligible.append(row)
+                close_checks[row.mapping_id] = close
+        ordinary = eligible
     query = (
         select(FnoFamily.family_asset_id, FnoFamily.reference_symbol)
         .join(Asset, Asset.id == FnoFamily.family_asset_id)
@@ -385,13 +408,14 @@ def ingest_bulk_prices(public_ids=(), limit=None):
     counts = Counter()
     checked = 0
     for start in range(0, len(symbols), BULK_QUOTE_BATCH):
+        if yahoo_paused():
+            return False
         batch = symbols[start:start + BULK_QUOTE_BATCH]
         checked_at = datetime.now(timezone.utc)
         try:
             quotes = get_bulk_quotes(batch)
-        except YahooQuoteRateLimit:
-            _bulk_paused_until = monotonic() + 300
-            logger.warning("Yahoo rate limited the quote sweep after %s symbols. Pausing for five minutes.", checked)
+        except YahooQuoteRateLimit as exc:
+            pause_yahoo(exc)
             return False
         except (KeyError, TypeError, ValueError, OSError) as exc:
             logger.warning("Yahoo bulk quote refresh stopped after %s symbols: %s", checked, exc)
@@ -400,7 +424,7 @@ def ingest_bulk_prices(public_ids=(), limit=None):
         counts.update(_save_current_prices([
             (row.mapping_id, row.provider_symbol, checked_at, None, quotes.get(row.provider_symbol))
             for row in ordinary if row.provider_symbol in batch_set
-        ], bulk=True))
+        ], bulk=True, close_checks=close_checks))
         counts.update(_save_futures_quotes(
             [(asset_id, symbol) for asset_id, symbol in references if symbol in batch_set], quotes,
         ))
@@ -418,6 +442,8 @@ def ingest_current_prices(public_ids=(), limit=None):
     import yfinance as yf
     from yfinance.exceptions import YFRateLimitError
 
+    if yahoo_paused():
+        return False
     yf.config.debug.hide_exceptions = False
     candidates = _quote_mappings(public_ids)[:limit]
     if not candidates:
@@ -435,17 +461,20 @@ def ingest_current_prices(public_ids=(), limit=None):
         for index, asset in enumerate(batch):
             if index:
                 sleep(REQUEST_SPACING_SECONDS)
+            if yahoo_paused():
+                complete = False
+                break
             symbol = asset.provider_symbol
             attempted += 1
             try:
-                ticker = yf.Ticker(symbol)
+                ticker = yf.Ticker(symbol, session=YAHOO_HISTORY_SESSION)
                 history = ticker.history(
                     period=YAHOO_HISTORY_PERIODS.get(symbol, "5d"),
                     interval="1d", auto_adjust=False, actions=False, timeout=10,
                 )
                 metadata = ticker.get_history_metadata()
-            except YFRateLimitError:
-                logger.warning("Yahoo rate limited the yfinance refresh at %s. Pausing until the next run.", symbol)
+            except (YFRateLimitError, YahooQuoteRateLimit) as exc:
+                pause_yahoo(exc)
                 complete = False
                 break
             except Exception as exc:
