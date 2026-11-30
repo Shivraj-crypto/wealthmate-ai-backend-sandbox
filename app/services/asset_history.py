@@ -1,0 +1,135 @@
+"""Storage and chart queries shared by the asset history feeds."""
+
+from datetime import datetime, time, timedelta
+
+from dateutil.relativedelta import relativedelta
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
+
+from ..models import AssetHistory, AssetProviderSymbol, FnoFamily, HistorySync
+
+
+CHART_RANGES = {"1D": 0, "1M": 1, "3M": 3, "1Y": 12, "5Y": 60}
+BAR_FIELDS = ("recorded_at", "session_date", "open", "high", "low", "close", "adjusted_close", "volume")
+
+
+def daily_point(session_date, close, zone):
+    return {
+        "session_date": session_date,
+        "recorded_at": datetime.combine(session_date, time.min, zone),
+        "close": close,
+    }
+
+
+def save_history(db, asset_id, provider, interval, points, observed_at):
+    if not points:
+        return 0
+    distinct = {point["recorded_at"]: point for point in points}
+    rows = [
+        {
+            "asset_id": asset_id, "provider": provider, "interval": interval, "observed_at": observed_at,
+            **{field: point.get(field) for field in BAR_FIELDS},
+        }
+        for _, point in sorted(distinct.items())
+    ]
+    return save_history_rows(db, rows)
+
+
+def save_history_rows(db, rows):
+    written = 0
+    for start in range(0, len(rows), 500):
+        statement = insert(AssetHistory).values(rows[start:start + 500])
+        latest = statement.excluded
+        updates = {
+            "session_date": latest.session_date, "close": latest.close, "observed_at": latest.observed_at,
+            **{
+                field: func.coalesce(latest[field], AssetHistory.__table__.c[field])
+                for field in ("open", "high", "low", "adjusted_close", "volume")
+            },
+        }
+        written += db.execute(statement.on_conflict_do_update(
+            constraint="uq_history_series_timestamp",
+            set_=updates,
+            where=AssetHistory.observed_at <= statement.excluded.observed_at,
+        )).rowcount
+    return written
+
+
+def chart_history(db, asset, chart_range):
+    interval = "5m" if chart_range == "1D" else "1d"
+    is_reference = bool(
+        asset.category == "FNO_FAMILY"
+        and db.scalar(select(FnoFamily.reference_symbol).where(FnoFamily.family_asset_id == asset.id))
+    )
+    result = {
+        "asset_id": asset.public_id,
+        "currency": asset.currency,
+        "range": chart_range,
+        "interval": "1wk" if chart_range == "5Y" else interval,
+        "series_type": (
+            "continuous_reference" if is_reference
+            else "nav" if asset.category == "MUTUAL_FUND"
+            else "clean_price" if asset.category == "BOND"
+            else "price"
+        ),
+        "status": "pending",
+        "provider": None,
+        "as_of": None,
+        "points": [],
+    }
+    daily_only = asset.category in ("BOND", "MUTUAL_FUND") or (
+        asset.market == "IN" and asset.category in ("FUTURE", "OPTION")
+    )
+    if (interval == "5m" and daily_only) or (asset.category == "FNO_FAMILY" and not is_reference):
+        result["status"] = "unsupported"
+        return result
+
+    history = AssetHistory
+    criteria = (history.asset_id == asset.id, history.interval == interval)
+    # Keep a chart on one source so a new valuation provider cannot mix with older prices.
+    primary = select(AssetProviderSymbol.id).where(
+        AssetProviderSymbol.asset_id == asset.id,
+        AssetProviderSymbol.provider == history.provider,
+        AssetProviderSymbol.is_primary.is_(True),
+        AssetProviderSymbol.is_active.is_(True),
+    ).exists()
+    latest = db.execute(
+        select(history.provider, history.recorded_at, history.session_date)
+        .where(*criteria)
+        .order_by(history.recorded_at.desc(), primary.desc(), history.provider)
+        .limit(1)
+    ).one_or_none()
+    if latest is None:
+        checked = db.scalar(select(HistorySync.asset_id).where(
+            HistorySync.asset_id == asset.id, HistorySync.interval == interval,
+        ).limit(1))
+        if checked is not None:
+            result["status"] = "unavailable"
+        return result
+
+    provider, timestamp, session_date = latest
+    query = select(history.recorded_at, history.session_date, history.close).where(
+        *criteria, history.provider == provider, history.recorded_at <= timestamp,
+    ).order_by(history.recorded_at)
+    if interval == "5m":
+        if asset.category in ("CRYPTO", "COMMODITY", "FUTURE") or is_reference:
+            query = query.where(history.recorded_at > timestamp - timedelta(days=1))
+        else:
+            query = query.where(
+                history.recorded_at > timestamp - timedelta(hours=30), history.session_date == session_date,
+            )
+    else:
+        first_session = session_date - relativedelta(months=CHART_RANGES[chart_range])
+        query = query.where(history.session_date >= first_session)
+
+    points = db.execute(query).all()
+    if chart_range == "5Y":
+        weekly = {}
+        for point in points:
+            weekly[point.session_date.isocalendar()[:2]] = point
+        points = weekly.values()
+    result.update(
+        status="available", provider=provider, as_of=timestamp,
+        points=[{"recorded_at": p.recorded_at, "session_date": p.session_date, "price": p.close} for p in points],
+    )
+    return result

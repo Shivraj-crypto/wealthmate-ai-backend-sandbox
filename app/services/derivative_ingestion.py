@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from ..database import SessionLocal
 from ..models import Asset, FnoContract, FnoFamily
+from .asset_history import daily_point, save_history_rows
 from .market_price_ingestion import (
     INDIA, NEW_YORK, decimal_value, fetch_nse_report, price_value, quote_timestamp,
 )
@@ -147,6 +148,14 @@ def _save_contracts(records):
                 },
                 where=FnoContract.family_asset_id == contracts.excluded.family_asset_id,
             ))
+            save_history_rows(db, [
+                {
+                    "asset_id": asset_ids[asset["public_id"]], "provider": "NSE_FNO", "interval": "1d",
+                    "observed_at": asset["ingested_at"],
+                    **daily_point(asset["quote_timestamp"].astimezone(INDIA).date(), asset["current_price"], INDIA),
+                }
+                for asset, _ in batch if asset["market"] == "IN" and asset["public_id"] in asset_ids
+            ])
             saved += len(asset_ids)
     return saved
 

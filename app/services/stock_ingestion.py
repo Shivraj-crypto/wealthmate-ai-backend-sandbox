@@ -54,7 +54,7 @@ def _yfinance_mappings(*columns):
     )
 
 
-def _quote_values(asset, symbol, history, metadata):
+def yahoo_price_divisor(asset, symbol, metadata, expected_type=None):
     if metadata.get("symbol") != symbol:
         raise ValueError("Yahoo returned a different symbol")
     instrument = metadata.get("instrumentType")
@@ -71,7 +71,7 @@ def _quote_values(asset, symbol, history, metadata):
         and metadata.get("exchangeName") == "NSI"
     ):
         instrument = "ETF"
-    if instrument != YAHOO_INSTRUMENT_TYPES[asset.category]:
+    if instrument != (expected_type or YAHOO_INSTRUMENT_TYPES[asset.category]):
         raise ValueError(f"unexpected Yahoo instrument type {instrument!r}")
 
     currency = metadata.get("currency")
@@ -80,9 +80,19 @@ def _quote_values(asset, symbol, history, metadata):
     if currency != asset.currency and divisor == 1:
         raise ValueError(f"Yahoo currency {currency!r} disagrees with {asset.currency}")
 
+    return divisor
+
+
+def yahoo_bar_price(raw, divisor):
+    value = price_value(str(raw)) if raw is not None else None
+    return price_value(value / divisor) if value is not None else None
+
+
+def _quote_values(asset, symbol, history, metadata):
+    divisor = yahoo_price_divisor(asset, symbol, metadata)
+
     def price(raw):
-        value = price_value(str(raw)) if raw is not None else None
-        return price_value(value / divisor) if value is not None else None
+        return yahoo_bar_price(raw, divisor)
 
     latest = price(metadata.get("regularMarketPrice"))
     if latest is None:

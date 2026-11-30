@@ -100,6 +100,40 @@ class Asset(Base):
     )
 
 
+class AssetHistory(Base):
+    __tablename__ = "history"
+
+    history_id = Column(BigInteger, primary_key=True)
+    asset_id = Column(Integer, ForeignKey("assets.id", ondelete="CASCADE"), nullable=False)
+    recorded_at = Column(DateTime(timezone=True), nullable=False)
+    session_date = Column(Date, nullable=False)
+    interval = Column(String(10), nullable=False)
+    provider = Column(String(30), nullable=False)
+    open = Column(Numeric(28, 10))
+    high = Column(Numeric(28, 10))
+    low = Column(Numeric(28, 10))
+    close = Column(Numeric(28, 10), nullable=False)
+    adjusted_close = Column(Numeric(28, 10))
+    volume = Column(Numeric(28, 8))
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    observed_at = Column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("asset_id", "interval", "provider", "recorded_at", name="uq_history_series_timestamp"),
+    )
+
+
+class HistorySync(Base):
+    __tablename__ = "history_sync"
+
+    asset_id = Column(Integer, ForeignKey("assets.id", ondelete="CASCADE"), primary_key=True)
+    provider = Column(String(30), primary_key=True)
+    interval = Column(String(10), primary_key=True)
+    provider_symbol = Column(String(150), nullable=False)
+    checked_at = Column(DateTime(timezone=True), nullable=False)
+    backfilled = Column(Boolean, nullable=False)
+
+
 class AssetProviderSymbol(Base):
     __tablename__ = "asset_provider_symbols"
 

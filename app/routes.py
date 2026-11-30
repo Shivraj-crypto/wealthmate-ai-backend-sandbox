@@ -3,12 +3,13 @@ from .database import SessionLocal
 from typing import Annotated
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field
-from .models import Stock, HistoricalPrice
-from .schemas import StockResponse
+from .models import Asset, Stock, HistoricalPrice
+from .schemas import AssetChartResponse, StockResponse
+from .services.asset_history import CHART_RANGES, chart_history
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from datetime import timedelta
-from sqlalchemy import func
+from sqlalchemy import func, select
 
 
 router = APIRouter()
@@ -135,4 +136,16 @@ async def get_stock_history(
         )
 
     return history
-    
+
+
+@router.get("/assets/{public_id}/history", response_model=AssetChartResponse)
+def get_asset_history(db: db_dependency_injection, public_id: str, chart_range: str = "1D"):
+    """Get a session of five-minute candles or calendar ranges of daily closes."""
+    chart_range = chart_range.upper()
+    chart_range = {"1MO": "1M", "3MO": "3M"}.get(chart_range, chart_range)
+    if chart_range not in CHART_RANGES:
+        raise HTTPException(status_code=400, detail="Use 1D, 1M, 3M, 1Y or 5Y")
+    asset = db.scalar(select(Asset).where(Asset.public_id == public_id.upper()))
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return chart_history(db, asset, chart_range)

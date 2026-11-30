@@ -378,14 +378,28 @@ Table history {
   volume decimal(28, 8)
 
   recorded_at timestamptz [not null]
-  interval varchar(10) [not null]       // 5m, 15m, 1h, 1d, 1wk
+  session_date date [not null]          // Date in the instrument's exchange timezone.
+  interval varchar(10) [not null]       // 5m or 1d. Weekly points are derived at query time.
   provider varchar(30) [not null]
 
   created_at timestamptz [not null, default: `now()`]
+  observed_at timestamptz [not null]
 
   indexes {
-    (asset_id, recorded_at, interval, provider) [unique]
-    (asset_id, interval, recorded_at)
+    (asset_id, interval, provider, recorded_at) [unique]
+  }
+}
+
+Table history_sync {
+  asset_id int [not null, ref: > assets.id]
+  provider varchar(30) [not null]
+  interval varchar(10) [not null]
+  provider_symbol varchar(150) [not null]
+  checked_at timestamptz [not null]
+  backfilled boolean [not null]
+
+  indexes {
+    (asset_id, provider, interval) [pk]
   }
 }
 

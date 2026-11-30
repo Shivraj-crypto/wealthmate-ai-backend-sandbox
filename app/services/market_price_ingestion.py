@@ -364,39 +364,42 @@ def ingest_kraken():
     return bool(quotes) and not failed
 
 
+def fetch_nse_session(file_type, session_date):
+    if file_type == "cash":
+        file_name = f"BhavCopy_NSE_CM_0_0_0_{session_date:%Y%m%d}_F_0000.csv"
+        path = f"content/cm/{file_name}.zip"
+    elif file_type == "derivatives":
+        file_name = f"BhavCopy_NSE_FO_0_0_0_{session_date:%Y%m%d}_F_0000.csv"
+        path = f"content/fo/{file_name}.zip"
+    else:
+        file_name = f"ind_close_all_{session_date:%d%m%Y}.csv"
+        path = f"content/indices/{file_name}"
+    try:
+        with urlopen(f"{NSE_ARCHIVE}/{path}", timeout=20) as response:
+            raw = response.read()
+    except HTTPError as exc:
+        if exc.code == 404:
+            return []
+        raise
+
+    if file_type in {"cash", "derivatives"}:
+        try:
+            with ZipFile(BytesIO(raw)) as archive:
+                raw = archive.read(file_name)
+        except (BadZipFile, KeyError) as exc:
+            raise ValueError("NSE returned an invalid report archive") from exc
+    return list(csv.DictReader(StringIO(raw.decode("utf-8-sig"), newline="")))
+
+
 def fetch_nse_report(file_type):
     local_now = datetime.now(INDIA)
     day = local_now.date() - timedelta(days=local_now.hour < 18)
     for offset in range(8):
         session_date = day - timedelta(days=offset)
-        if session_date.weekday() >= 5:
-            continue
-        if file_type == "cash":
-            file_name = f"BhavCopy_NSE_CM_0_0_0_{session_date:%Y%m%d}_F_0000.csv"
-            path = f"content/cm/{file_name}.zip"
-        elif file_type == "derivatives":
-            file_name = f"BhavCopy_NSE_FO_0_0_0_{session_date:%Y%m%d}_F_0000.csv"
-            path = f"content/fo/{file_name}.zip"
-        else:
-            file_name = f"ind_close_all_{session_date:%d%m%Y}.csv"
-            path = f"content/indices/{file_name}"
-        try:
-            with urlopen(f"{NSE_ARCHIVE}/{path}", timeout=20) as response:
-                raw = response.read()
-        except HTTPError as exc:
-            if exc.code == 404:
-                continue
-            raise
-
-        if file_type in {"cash", "derivatives"}:
-            try:
-                with ZipFile(BytesIO(raw)) as archive:
-                    raw = archive.read(file_name)
-            except (BadZipFile, KeyError) as exc:
-                raise ValueError("NSE returned an invalid report archive") from exc
-        records = list(csv.DictReader(StringIO(raw.decode("utf-8-sig"), newline="")))
-        if records:
-            return session_date, records
+        if session_date.weekday() < 5:
+            records = fetch_nse_session(file_type, session_date)
+            if records:
+                return session_date, records
     raise ValueError(f"No recent NSE {file_type} report was found")
 
 

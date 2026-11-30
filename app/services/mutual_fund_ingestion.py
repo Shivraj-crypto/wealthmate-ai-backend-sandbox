@@ -14,6 +14,7 @@ from sqlalchemy import and_, or_, select, update
 
 from ..database import SessionLocal
 from ..models import Asset, AssetProviderSymbol
+from .asset_history import daily_point, save_history
 
 
 logger = logging.getLogger(__name__)
@@ -125,6 +126,13 @@ def ingest_latest_navs() -> bool:
                     ingested_at=received_at,
                 ),
             )
+            if result.rowcount or db.scalar(select(mapping.id).where(
+                mapping.id == fund.mapping_id, mapping.asset_id == fund.id,
+                mapping.provider_symbol == fund.provider_symbol, is_mfapi_primary,
+            )):
+                save_history(
+                    db, fund.id, "MFAPI", "1d", [daily_point(nav_date.date(), nav, INDIA)], received_at,
+                )
             updated += result.rowcount
             skipped += 1 - result.rowcount
 
