@@ -198,6 +198,7 @@ Table funds {
 // 7. BONDS
 // ============================================================
 
+// Fixed-income catalog metadata links to ETF and Treasury yield assets.
 Table bonds {
   bond_id int [pk, increment]
   asset_id int [not null, unique, ref: - assets.id]

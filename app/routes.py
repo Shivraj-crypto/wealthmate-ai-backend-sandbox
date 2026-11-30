@@ -6,9 +6,10 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
 from .database import SessionLocal
-from .models import Asset, AssetProviderSymbol, FnoFamily, IngestionProviderState
+from .fixed_income import FIXED_INCOME, TREASURY_YIELDS
+from .models import Asset, AssetProviderSymbol, Bond, FnoFamily, IngestionProviderState
 from .scheduler import INGESTION_LOCK_ID
-from .schemas import AssetChartResponse, AssetPriceResponse
+from .schemas import AssetChartResponse, AssetPriceResponse, FixedIncomeQuote
 from .services.asset_history import CHART_RANGES, chart_history
 from .services.ingestion_throttle import YAHOO
 from .services.market_sessions import SESSION_CATEGORIES, quote_window
@@ -117,6 +118,10 @@ def get_asset_price(
                 "quote_age_seconds": _quote_age(family.reference_quote_at, now),
             }
 
+    return _price_payload(asset, now, reference_quote)
+
+
+def _price_payload(asset, now, reference_quote=None):
     return {
         "id": asset.id,
         "public_id": asset.public_id,
@@ -126,6 +131,7 @@ def get_asset_price(
         "market": asset.market,
         "exchange": asset.exchange,
         "currency": asset.currency,
+        "price_unit": "percent" if asset.public_id in TREASURY_YIELDS else "currency",
         "market_state": asset.market_state,
         "quote_status": asset.quote_status,
         "current_price": asset.current_price,
@@ -135,6 +141,22 @@ def get_asset_price(
         "quote_age_seconds": _quote_age(asset.quote_timestamp, now),
         "reference_quote": reference_quote,
     }
+
+
+@router.get("/assets/bonds", response_model=list[FixedIncomeQuote])
+def get_fixed_income(db: db_dependency_injection):
+    """Get the latest stored quotes for the Bonds catalog in catalog order."""
+    now = datetime.now(timezone.utc)
+    rows = db.execute(
+        select(Asset, Bond.bond_type)
+        .join_from(Asset, Bond, Bond.asset_id == Asset.id)
+        .where(Asset.public_id.in_(tuple(FIXED_INCOME)))
+    )
+    quotes = {
+        asset.public_id: {**_price_payload(asset, now), "bond_type": bond_type}
+        for asset, bond_type in rows
+    }
+    return [quotes[ticker] for ticker in FIXED_INCOME if ticker in quotes]
 
 
 @router.get("/assets/{public_id}/history", response_model=AssetChartResponse)

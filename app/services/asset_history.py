@@ -6,6 +6,7 @@ from dateutil.relativedelta import relativedelta
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
+from ..fixed_income import TREASURY_YIELDS
 from ..models import AssetHistory, AssetProviderSymbol, FnoFamily, HistorySync
 
 
@@ -82,13 +83,16 @@ def chart_history(db, asset, chart_range):
         asset.category == "FNO_FAMILY"
         and db.scalar(select(FnoFamily.reference_symbol).where(FnoFamily.family_asset_id == asset.id))
     )
+    is_yield = asset.public_id in TREASURY_YIELDS
     result = {
         "asset_id": asset.public_id,
         "currency": asset.currency,
+        "price_unit": "percent" if is_yield else "currency",
         "range": chart_range,
         "interval": "1wk" if chart_range == "5Y" else interval,
         "series_type": (
             "continuous_reference" if is_reference
+            else "yield" if is_yield
             else "nav" if asset.category == "MUTUAL_FUND"
             else "clean_price" if asset.category == "BOND"
             else "price"

@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from ..database import SessionLocal
+from ..fixed_income import TREASURY_YIELDS
 from ..models import Asset, AssetProviderSymbol, FnoFamily, HistorySync
 from .asset_history import INTRADAY_INTERVAL_MINUTES, daily_point, save_history
 from .ingestion_throttle import pause_yahoo, yahoo_paused
@@ -104,16 +105,19 @@ def _yahoo_points(asset, symbol, frame, metadata, observed_at, interval):
     divisor = yahoo_price_divisor(asset, symbol, metadata, expected_type=expected)
     if frame.empty or frame.index.tz is None:
         return []
+    def price(raw):
+        return yahoo_bar_price(raw, divisor, allow_signed=asset.public_id in TREASURY_YIELDS)
+
     points = []
     for timestamp, raw in frame.iterrows():
         recorded = timestamp.to_pydatetime()
-        close = yahoo_bar_price(raw.get("Close"), divisor)
+        close = price(raw.get("Close"))
         if recorded > observed_at or close is None:
             continue
         if interval == "5m" and recorded.timestamp() % 300:
             continue
         prices = {
-            field: yahoo_bar_price(raw.get(column), divisor)
+            field: price(raw.get(column))
             for field, column in (("open", "Open"), ("high", "High"), ("low", "Low"), ("adjusted_close", "Adj Close"))
         }
         volume = decimal_value(str(raw.get("Volume")), scale=8, whole_digits=20)

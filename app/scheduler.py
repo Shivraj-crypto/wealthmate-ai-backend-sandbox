@@ -1,5 +1,4 @@
 import logging
-import os
 from datetime import datetime, timezone
 from threading import Event, Thread
 
@@ -10,7 +9,6 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .database import engine
 
-from .services.bond_ingestion import MARKETS as BOND_MARKETS, ingest_bond_prices
 from .services.derivative_ingestion import ingest_yahoo_derivatives
 from .services.history_ingestion import ingest_mfapi_history, ingest_yahoo_history
 from .services.market_price_ingestion import NEW_YORK
@@ -89,21 +87,6 @@ def _build_scheduler():
         max_instances=1,
         coalesce=True,
     )
-
-    for name, market in BOND_MARKETS.items():
-        if os.getenv(market.path_env):
-            scheduler.add_job(
-                ingest_bond_prices,
-                "cron",
-                args=(name,),
-                day_of_week="tue-sat",
-                hour=6,
-                timezone=market.zone,
-                id=f"{name}_bond_prices",
-                max_instances=1,
-                replace_existing=True,
-                coalesce=True,
-            )
 
     return scheduler
 

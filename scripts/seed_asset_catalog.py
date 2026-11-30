@@ -2,15 +2,14 @@
 
 import argparse
 import csv
-import re
-from datetime import date
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 
 from app.database import engine
+from app.fixed_income import FIXED_INCOME, TREASURY_YIELDS
 from app.models import Asset, AssetProviderSymbol, Bond
 
 
@@ -28,7 +27,6 @@ CATEGORIES = {
 MARKETS = {"us": "US", "india": "IN", "global": "GLOBAL"}
 ASSET_KEY = ("symbol", "market", "exchange")
 PROVIDER_KEY = ("provider", "provider_symbol", "provider_market", "provider_exchange")
-TREASURY_EVIDENCE = re.compile(r"Exact CUSIP; ([^;]+); maturity (\d{4}-\d{2}-\d{2}); [^;]+")
 
 
 def asset_values(row: dict[str, str]) -> dict:
@@ -65,9 +63,8 @@ def provider_values(row: dict[str, str], asset: dict) -> dict | None:
     provider = row["provider"]
     symbol = row["provider_symbol"]
     is_nav_verified = provider == "MFAPI" and row["status"] == "NAV_VERIFIED"
-    is_treasury_metadata = provider == "US_TREASURY" and row["status"] == "METADATA_VERIFIED"
     is_yahoo_candidate = provider == "YAHOO" and asset["category"] != "FNO_FAMILY"
-    if not symbol or not (is_nav_verified or is_treasury_metadata or is_yahoo_candidate):
+    if not symbol or not (is_nav_verified or is_yahoo_candidate):
         return None
 
     return {
@@ -80,27 +77,10 @@ def provider_values(row: dict[str, str], asset: dict) -> dict | None:
     }
 
 
-def treasury_bond_values(row: dict[str, str]) -> dict | None:
-    if row["provider"] != "US_TREASURY" or row["status"] != "METADATA_VERIFIED":
-        return None
-
-    evidence = TREASURY_EVIDENCE.fullmatch(row["evidence"])
-    if evidence is None or row["provider_symbol"] != row["catalog_identifier"]:
-        raise ValueError(f"{row['public_id']}: invalid Treasury metadata evidence")
-    bond_type, maturity = evidence.groups()
-    if not row["name"].endswith(maturity):
-        raise ValueError(f"{row['public_id']}: Treasury maturity disagrees with the catalog")
-    return {
-        "issuer": "U.S. Treasury",
-        "bond_type": bond_type,
-        "maturity_date": date.fromisoformat(maturity),
-    }
-
-
-def read_audit(path: Path) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
+def read_audit(path: Path) -> tuple[list[dict], dict[str, dict], list[str]]:
     assets = []
     mappings = {}
-    bonds = {}
+    retired_bonds = []
     public_ids = set()
     asset_keys = set()
     provider_keys = set()
@@ -108,6 +88,9 @@ def read_audit(path: Path) -> tuple[list[dict], dict[str, dict], dict[str, dict]
         for row in csv.DictReader(source):
             asset = asset_values(row)
             public_id = asset["public_id"]
+            if asset["category"] == "BOND":
+                retired_bonds.append(public_id)
+                continue
             asset_key = tuple(asset[key] for key in ASSET_KEY)
             if public_id in public_ids or asset_key in asset_keys:
                 raise ValueError(f"{public_id}: duplicate catalog identity")
@@ -123,18 +106,53 @@ def read_audit(path: Path) -> tuple[list[dict], dict[str, dict], dict[str, dict]
                 provider_keys.add(provider_key)
                 mappings[public_id] = mapping
 
-            bond = treasury_bond_values(row)
-            if bond is not None:
-                bonds[public_id] = bond
-
     if not assets:
         raise ValueError(f"{path}: no catalog rows")
+    return assets, mappings, retired_bonds
+
+
+def add_fixed_income(assets, mappings):
+    by_public_id = {asset["public_id"]: asset for asset in assets}
+    for ticker, (name, _) in FIXED_INCOME.items():
+        is_indian = ticker.endswith(".NS")
+        fields = {
+            "public_id": ticker,
+            "symbol": ticker.removesuffix(".NS"),
+            "name": name,
+            "category": "INDEX" if ticker in TREASURY_YIELDS else "ETF",
+            "market": "IN" if is_indian else "US",
+            "exchange": "NSE" if is_indian else "UNKNOWN",
+            "currency": "INR" if is_indian else "USD",
+            "quote_status": "PENDING",
+        }
+        existing = by_public_id.get(ticker)
+        if existing is None:
+            assets.append(fields)
+        elif any(existing[key] != fields[key] for key in (*ASSET_KEY, "category", "currency")):
+            raise ValueError(f"{ticker}: fixed-income entry conflicts with its audited identity")
+        mappings[ticker] = {
+            "provider": "YAHOO",
+            "provider_symbol": ticker,
+            "provider_market": fields["market"],
+            "provider_exchange": fields["exchange"],
+            "is_primary": False,
+            "is_active": False,
+        }
     assets.sort(key=lambda asset: tuple(asset[key] for key in ASSET_KEY))
-    return assets, mappings, bonds
+
+
+def retire_individual_bonds(connection, public_ids):
+    ids = select(Asset.id).where(Asset.category == "BOND", Asset.public_id.in_(public_ids))
+    with_for_update = connection.execute(ids.with_for_update()).scalars().all()
+    if not with_for_update:
+        return
+    connection.execute(delete(Bond).where(Bond.asset_id.in_(with_for_update)))
+    connection.execute(delete(AssetProviderSymbol).where(AssetProviderSymbol.asset_id.in_(with_for_update)))
+    connection.execute(delete(Asset).where(Asset.id.in_(with_for_update)))
 
 
 def seed_catalog(
-    connection: Connection, assets: list[dict], mappings: dict[str, dict], bonds: dict[str, dict],
+    connection: Connection, assets: list[dict], mappings: dict[str, dict],
 ) -> None:
     for start in range(0, len(assets), 250):
         batch = assets[start:start + 250]
@@ -191,11 +209,18 @@ def seed_catalog(
         if any(found.get(key) != asset_id for key, asset_id in expected.items()):
             raise ValueError("An audited provider symbol is already assigned to another asset")
 
-    if bonds:
-        bond_insert = insert(Bond).values([
-            {"asset_id": asset_ids[public_id], **details} for public_id, details in bonds.items()
-        ])
-        connection.execute(bond_insert.on_conflict_do_nothing(constraint="uq_bonds_asset_id"))
+    bond_insert = insert(Bond).values([
+        {"asset_id": asset_ids[ticker], "bond_type": bond_type}
+        for ticker, (_, bond_type) in FIXED_INCOME.items()
+    ])
+    connection.execute(bond_insert.on_conflict_do_update(
+        constraint="uq_bonds_asset_id", set_={"bond_type": bond_insert.excluded.bond_type},
+        where=Bond.bond_type.is_distinct_from(bond_insert.excluded.bond_type),
+    ))
+    for ticker, (name, _) in FIXED_INCOME.items():
+        connection.execute(update(Asset).where(
+            Asset.id == asset_ids[ticker], Asset.name != name,
+        ).values(name=name))
 
 
 def main() -> None:
@@ -203,11 +228,13 @@ def main() -> None:
     parser.add_argument("--audit", type=Path, default=AUDIT_PATH)
     args = parser.parse_args()
 
-    assets, mappings, bonds = read_audit(args.audit)
+    assets, mappings, retired_bonds = read_audit(args.audit)
+    add_fixed_income(assets, mappings)
     with engine.begin() as connection:
-        seed_catalog(connection, assets, mappings, bonds)
+        retire_individual_bonds(connection, retired_bonds)
+        seed_catalog(connection, assets, mappings)
     print(f"Seeded catalog with {len(assets):,} assets, {len(mappings):,} provider mappings, "
-          f"and {len(bonds):,} verified bond records.")
+          f"and {len(FIXED_INCOME):,} fixed-income listings.")
 
 
 if __name__ == "__main__":

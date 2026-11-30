@@ -12,6 +12,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session, aliased
 
 from ..database import SessionLocal
+from ..fixed_income import TREASURY_YIELDS
 from ..models import Asset, AssetProviderSymbol, FnoFamily, HistoricalPrice, Stock
 from .asset_history import quote_point, save_history_rows
 from .ingestion_throttle import pause_yahoo, yahoo_paused
@@ -90,9 +91,10 @@ def yahoo_price_divisor(asset, symbol, metadata, expected_type=None):
     return divisor
 
 
-def yahoo_bar_price(raw, divisor):
-    value = price_value(str(raw)) if raw is not None else None
-    return price_value(value / divisor) if value is not None else None
+def yahoo_bar_price(raw, divisor, *, allow_signed=False):
+    parse = decimal_value if allow_signed else price_value
+    value = parse(str(raw)) if raw is not None else None
+    return parse(value / divisor) if value is not None else None
 
 
 def _yahoo_quote_time(raw):
@@ -107,7 +109,7 @@ def _quote_values(asset, symbol, history, metadata):
     divisor = yahoo_price_divisor(asset, symbol, metadata)
 
     def price(raw):
-        return yahoo_bar_price(raw, divisor)
+        return yahoo_bar_price(raw, divisor, allow_signed=asset.public_id in TREASURY_YIELDS)
 
     latest = price(metadata.get("regularMarketPrice"))
     if latest is None:
@@ -147,19 +149,22 @@ def _bulk_quote_values(asset, symbol, quote, *, expected_type=None):
     }
     divisor = yahoo_price_divisor(asset, symbol, metadata, expected_type)
     timestamp = _yahoo_quote_time(quote.get("regularMarketTime"))
-    current = yahoo_bar_price(quote.get("regularMarketPrice"), divisor)
+    def price(raw):
+        return yahoo_bar_price(raw, divisor, allow_signed=asset.public_id in TREASURY_YIELDS)
+
+    current = price(quote.get("regularMarketPrice"))
     if current is None:
         raise ValueError("no valid regular-market price")
-    previous = yahoo_bar_price(quote.get("regularMarketPreviousClose"), divisor)
+    previous = price(quote.get("regularMarketPreviousClose"))
     volume = quote.get("regularMarketVolume")
     market_state = quote.get("marketState")
     return timestamp, False, {
         "current_price": current,
         "previous_close": previous,
         "change_percent": decimal_value((current / previous - 1) * 100, scale=6, whole_digits=6) if previous else None,
-        "open": yahoo_bar_price(quote.get("regularMarketOpen"), divisor),
-        "high": yahoo_bar_price(quote.get("regularMarketDayHigh"), divisor),
-        "low": yahoo_bar_price(quote.get("regularMarketDayLow"), divisor),
+        "open": price(quote.get("regularMarketOpen")),
+        "high": price(quote.get("regularMarketDayHigh")),
+        "low": price(quote.get("regularMarketDayLow")),
         "volume": decimal_value(str(volume), scale=8, whole_digits=20) if volume is not None else None,
         "market_state": market_state,
     }

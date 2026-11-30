@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from typing import Literal
 from pydantic import BaseModel
 
 
@@ -19,6 +20,7 @@ class AssetPriceResponse(BaseModel):
     market: str
     exchange: str
     currency: str
+    price_unit: Literal["currency", "percent"]
     market_state: str | None
     quote_status: str
     current_price: float | None
@@ -27,6 +29,10 @@ class AssetPriceResponse(BaseModel):
     quote_timestamp: datetime | None
     quote_age_seconds: int | None
     reference_quote: ReferenceQuote | None
+
+
+class FixedIncomeQuote(AssetPriceResponse):
+    bond_type: str
 
 
 class ChartPoint(BaseModel):
@@ -39,6 +45,7 @@ class ChartPoint(BaseModel):
 class AssetChartResponse(BaseModel):
     asset_id: str
     currency: str
+    price_unit: Literal["currency", "percent"]
     range: str
     interval: str
     series_type: str
