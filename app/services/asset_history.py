@@ -3,13 +3,14 @@
 from datetime import datetime, time, timedelta
 
 from dateutil.relativedelta import relativedelta
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
 from ..models import AssetHistory, AssetProviderSymbol, FnoFamily, HistorySync
 
 
 CHART_RANGES = {"1D": 0, "1M": 1, "3M": 3, "1Y": 12, "5Y": 60}
+INTRADAY_INTERVAL_MINUTES = 5
 BAR_FIELDS = ("recorded_at", "session_date", "open", "high", "low", "close", "adjusted_close", "volume")
 
 
@@ -21,6 +22,17 @@ def daily_point(session_date, close, zone):
     }
 
 
+def quote_point(asset_id, price, timestamp, zone):
+    bucket = timestamp.replace(
+        minute=timestamp.minute - timestamp.minute % INTRADAY_INTERVAL_MINUTES, second=0, microsecond=0,
+    )
+    return {
+        "asset_id": asset_id, "provider": "YAHOO", "interval": "5m",
+        "recorded_at": bucket, "session_date": timestamp.astimezone(zone).date(),
+        "close": price, "observed_at": timestamp, "provisional": True,
+    }
+
+
 def save_history(db, asset_id, provider, interval, points, observed_at):
     if not points:
         return 0
@@ -28,6 +40,7 @@ def save_history(db, asset_id, provider, interval, points, observed_at):
     rows = [
         {
             "asset_id": asset_id, "provider": provider, "interval": interval, "observed_at": observed_at,
+            "provisional": point.get("provisional", False),
             **{field: point.get(field) for field in BAR_FIELDS},
         }
         for _, point in sorted(distinct.items())
@@ -38,10 +51,15 @@ def save_history(db, asset_id, provider, interval, points, observed_at):
 def save_history_rows(db, rows):
     written = 0
     for start in range(0, len(rows), 500):
-        statement = insert(AssetHistory).values(rows[start:start + 500])
+        statement = insert(AssetHistory).values([
+            {"provisional": False, **row} for row in rows[start:start + 500]
+        ])
         latest = statement.excluded
         updates = {
-            "session_date": latest.session_date, "close": latest.close, "observed_at": latest.observed_at,
+            "session_date": latest.session_date,
+            "close": latest.close,
+            "observed_at": latest.observed_at,
+            "provisional": latest.provisional,
             **{
                 field: func.coalesce(latest[field], AssetHistory.__table__.c[field])
                 for field in ("open", "high", "low", "adjusted_close", "volume")
@@ -50,7 +68,10 @@ def save_history_rows(db, rows):
         written += db.execute(statement.on_conflict_do_update(
             constraint="uq_history_series_timestamp",
             set_=updates,
-            where=AssetHistory.observed_at <= statement.excluded.observed_at,
+            where=or_(
+                and_(AssetHistory.provisional.is_(True), latest.provisional.is_(False)),
+                and_(AssetHistory.provisional == latest.provisional, AssetHistory.observed_at <= latest.observed_at),
+            ),
         )).rowcount
     return written
 
@@ -94,7 +115,7 @@ def chart_history(db, asset, chart_range):
         AssetProviderSymbol.is_active.is_(True),
     ).exists()
     latest = db.execute(
-        select(history.provider, history.recorded_at, history.session_date)
+        select(history.provider, history.recorded_at, history.session_date, history.observed_at, history.provisional)
         .where(*criteria)
         .order_by(history.recorded_at.desc(), primary.desc(), history.provider)
         .limit(1)
@@ -107,8 +128,8 @@ def chart_history(db, asset, chart_range):
             result["status"] = "unavailable"
         return result
 
-    provider, timestamp, session_date = latest
-    query = select(history.recorded_at, history.session_date, history.close).where(
+    provider, timestamp, session_date, observed_at, provisional = latest
+    query = select(history.recorded_at, history.session_date, history.close, history.provisional).where(
         *criteria, history.provider == provider, history.recorded_at <= timestamp,
     ).order_by(history.recorded_at)
     if interval == "5m":
@@ -129,7 +150,13 @@ def chart_history(db, asset, chart_range):
             weekly[point.session_date.isocalendar()[:2]] = point
         points = weekly.values()
     result.update(
-        status="available", provider=provider, as_of=timestamp,
-        points=[{"recorded_at": p.recorded_at, "session_date": p.session_date, "price": p.close} for p in points],
+        status="available", provider=provider, as_of=observed_at if provisional else timestamp,
+        points=[
+            {
+                "recorded_at": p.recorded_at, "session_date": p.session_date,
+                "price": p.close, "provisional": p.provisional,
+            }
+            for p in points
+        ],
     )
     return result

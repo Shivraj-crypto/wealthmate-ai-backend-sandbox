@@ -5,21 +5,24 @@ import logging
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from math import isclose
-from time import sleep
+from time import monotonic, sleep
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session, aliased
 
 from ..database import SessionLocal
-from ..models import Asset, AssetProviderSymbol, HistoricalPrice, Stock
+from ..models import Asset, AssetProviderSymbol, FnoFamily, HistoricalPrice, Stock
+from .asset_history import quote_point, save_history_rows
 from .market_price_ingestion import MASSIVE, NEW_YORK, decimal_value, price_value, quote_timestamp
 from .stock_symbols import get_stock_symbols
-from .yahoo_service import MAX_QUOTE_BATCH, get_historical_prices
+from .yahoo_service import BULK_QUOTE_BATCH, MAX_QUOTE_BATCH, YahooQuoteRateLimit, get_bulk_quotes, get_historical_prices
 
 
 logger = logging.getLogger(__name__)
 REQUEST_SPACING_SECONDS = 0.5
 BATCH_COOLDOWN_SECONDS = 8
+_bulk_paused_until = 0.0
 # The USD Fairfax listing can go several sessions without trading.
 YAHOO_HISTORY_PERIODS = {"FFH-U.TO": "1mo"}
 YAHOO_INSTRUMENT_TYPES = {
@@ -88,6 +91,14 @@ def yahoo_bar_price(raw, divisor):
     return price_value(value / divisor) if value is not None else None
 
 
+def _yahoo_quote_time(raw):
+    if isinstance(raw, datetime):
+        if raw.tzinfo is None:
+            raise ValueError("Yahoo quote timestamp has no timezone")
+        raw = int(raw.timestamp())
+    return quote_timestamp(raw)
+
+
 def _quote_values(asset, symbol, history, metadata):
     divisor = yahoo_price_divisor(asset, symbol, metadata)
 
@@ -98,12 +109,7 @@ def _quote_values(asset, symbol, history, metadata):
     if latest is None:
         raise ValueError("no valid regular-market price")
 
-    raw_time = metadata.get("regularMarketTime")
-    if isinstance(raw_time, datetime):
-        if raw_time.tzinfo is None:
-            raise ValueError("Yahoo quote timestamp has no timezone")
-        raw_time = int(raw_time.timestamp())
-    timestamp = quote_timestamp(raw_time)
+    timestamp = _yahoo_quote_time(metadata.get("regularMarketTime"))
     if history.empty or history.index.tz is None:
         raise ValueError("no dated Yahoo price history")
     quote_date = timestamp.astimezone(history.index.tz).date()
@@ -128,6 +134,46 @@ def _quote_values(asset, symbol, history, metadata):
     }
 
 
+def _bulk_quote_values(asset, symbol, quote, *, expected_type=None):
+    metadata = {
+        "symbol": quote.get("symbol"),
+        "instrumentType": quote.get("quoteType"),
+        "exchangeName": quote.get("exchange"),
+        "currency": quote.get("currency"),
+    }
+    divisor = yahoo_price_divisor(asset, symbol, metadata, expected_type)
+    timestamp = _yahoo_quote_time(quote.get("regularMarketTime"))
+    current = yahoo_bar_price(quote.get("regularMarketPrice"), divisor)
+    if current is None:
+        raise ValueError("no valid regular-market price")
+    previous = yahoo_bar_price(quote.get("regularMarketPreviousClose"), divisor)
+    volume = quote.get("regularMarketVolume")
+    market_state = quote.get("marketState")
+    return timestamp, False, {
+        "current_price": current,
+        "previous_close": previous,
+        "change_percent": decimal_value((current / previous - 1) * 100, scale=6, whole_digits=6) if previous else None,
+        "open": yahoo_bar_price(quote.get("regularMarketOpen"), divisor),
+        "high": yahoo_bar_price(quote.get("regularMarketDayHigh"), divisor),
+        "low": yahoo_bar_price(quote.get("regularMarketDayLow"), divisor),
+        "volume": decimal_value(str(volume), scale=8, whole_digits=20) if volume is not None else None,
+        "market_state": market_state,
+    }
+
+
+def _quote_point(asset_id, price, timestamp, metadata, history=None):
+    zone = history.index.tz if history is not None else None
+    if zone is None:
+        name = metadata.get("exchangeTimezoneName")
+        if not name:
+            return None
+        try:
+            zone = ZoneInfo(name)
+        except (TypeError, ValueError, ZoneInfoNotFoundError):
+            return None
+    return quote_point(asset_id, price, timestamp, zone)
+
+
 def _replaces_massive_close(asset, timestamp, checked_at, matches_daily_close):
     # Massive's daily bar timestamp can be 16:00 even after a 13:00 early close.
     stored = asset.quote_timestamp
@@ -141,7 +187,7 @@ def _replaces_massive_close(asset, timestamp, checked_at, matches_daily_close):
     )
 
 
-def _save_current_prices(results):
+def _save_current_prices(results, *, bulk=False):
     counts = Counter()
     if not results:
         return counts
@@ -164,12 +210,15 @@ def _save_current_prices(results):
                 AssetProviderSymbol.is_active.is_(True),
             )
         ))
-        legacy = {
-            stock.symbol: stock for stock in db.scalars(
-                select(Stock).where(Stock.symbol.in_([item[0] for item in by_mapping_id.values()]))
-                .order_by(Stock.id).with_for_update(),
-            )
-        }
+        legacy = {}
+        if not bulk:
+            legacy = {
+                stock.symbol: stock for stock in db.scalars(
+                    select(Stock).where(Stock.symbol.in_([item[0] for item in by_mapping_id.values()]))
+                    .order_by(Stock.id).with_for_update(),
+                )
+            }
+        live_points = []
         for asset, mapping in rows:
             symbol, checked_at, history, metadata = by_mapping_id[mapping.id]
             if mapping.provider_symbol != symbol or mapping.updated_at > checked_at:
@@ -177,15 +226,22 @@ def _save_current_prices(results):
                 continue
 
             # Oldest checks run first so the next scheduled pass resumes after an interrupted batch.
-            mapping.updated_at = checked_at
-            if history is None or metadata is None:
+            if not bulk:
+                mapping.updated_at = checked_at
+            if metadata is None or (not bulk and history is None):
                 counts["unavailable"] += 1
                 continue
             try:
-                timestamp, matches_daily_close, values = _quote_values(asset, symbol, history, metadata)
+                if bulk:
+                    timestamp, matches_daily_close, values = _bulk_quote_values(asset, symbol, metadata)
+                else:
+                    timestamp, matches_daily_close, values = _quote_values(asset, symbol, history, metadata)
             except (TypeError, ValueError) as exc:
                 counts["invalid"] += 1
                 logger.warning("%s: %s", asset.public_id, exc)
+                continue
+            if asset.quote_timestamp == timestamp and asset.ingested_at and asset.ingested_at > checked_at:
+                counts["kept_newer"] += 1
                 continue
             if asset.quote_timestamp is not None and timestamp < asset.quote_timestamp:
                 if asset.id not in massive_assets or not _replaces_massive_close(
@@ -195,6 +251,18 @@ def _save_current_prices(results):
                     continue
                 counts["same_session"] += 1
 
+            sparse_quote = symbol in YAHOO_HISTORY_PERIODS and checked_at - timestamp > timedelta(days=7)
+            status = "STALE" if sparse_quote else "AVAILABLE"
+            if (
+                bulk and mapping.is_primary and mapping.is_active
+                and asset.quote_timestamp == timestamp and asset.quote_status == status
+                and all(getattr(asset, key) == value for key, value in values.items())
+            ):
+                counts["unchanged"] += 1
+                continue
+
+            if not mapping.is_primary or not mapping.is_active:
+                mapping.updated_at = checked_at
             if not mapping.is_primary:
                 db.execute(
                     update(AssetProviderSymbol)
@@ -210,10 +278,13 @@ def _save_current_prices(results):
 
             for key, value in values.items():
                 setattr(asset, key, value)
-            sparse_quote = symbol in YAHOO_HISTORY_PERIODS and checked_at - timestamp > timedelta(days=7)
-            asset.quote_status = "STALE" if sparse_quote else "AVAILABLE"
+            asset.quote_status = status
             asset.quote_timestamp = timestamp
             asset.ingested_at = checked_at
+            if asset.category != "MUTUAL_FUND":
+                point = _quote_point(asset.id, values["current_price"], timestamp, metadata, history)
+                if point is not None:
+                    live_points.append(point)
             counts["saved"] += 1
             if sparse_quote:
                 counts["stale"] += 1
@@ -226,15 +297,11 @@ def _save_current_prices(results):
                 change = values["change_percent"]
                 stock.current_change_percent = float(change / 100) if change is not None else None
                 stock.price_updated_at = checked_at.replace(tzinfo=None)
+        save_history_rows(db, live_points)
     return counts
 
 
-def ingest_current_prices(public_ids=(), limit=None):
-    import yfinance as yf
-    from yfinance.exceptions import YFRateLimitError
-
-    yf.config.debug.hide_exceptions = False
-
+def _quote_mappings(public_ids):
     mapping = AssetProviderSymbol
     query = _yfinance_mappings(Asset.id, Asset.public_id, mapping.id.label("mapping_id"), mapping.provider_symbol)
     if public_ids:
@@ -245,7 +312,114 @@ def ingest_current_prices(public_ids=(), limit=None):
     by_asset = {}
     for row in rows:
         by_asset.setdefault(row.id, row)
-    candidates = list(by_asset.values())[:limit]
+    return list(by_asset.values())
+
+
+def _save_futures_quotes(targets, quotes):
+    by_id = dict(targets)
+    if not by_id:
+        return Counter()
+    counts = Counter()
+    live_points = []
+    with SessionLocal.begin() as db:
+        rows = db.execute(
+            select(Asset, FnoFamily)
+            .join(FnoFamily, FnoFamily.family_asset_id == Asset.id)
+            .where(FnoFamily.family_asset_id.in_(by_id))
+            .order_by(Asset.id)
+            .with_for_update(of=FnoFamily)
+        ).all()
+        for asset, family in rows:
+            symbol = by_id[asset.id]
+            quote = quotes.get(symbol)
+            if quote is None or family.reference_symbol != symbol:
+                counts["unavailable"] += 1
+                continue
+            try:
+                timestamp, _, values = _bulk_quote_values(asset, symbol, quote, expected_type="FUTURE")
+            except (TypeError, ValueError) as exc:
+                logger.warning("%s: %s", asset.public_id, exc)
+                counts["invalid"] += 1
+                continue
+            if family.reference_quote_at is not None and timestamp < family.reference_quote_at:
+                counts["kept_newer"] += 1
+                continue
+            price = values["current_price"]
+            if family.reference_quote_at == timestamp and family.reference_price == price:
+                counts["unchanged"] += 1
+                continue
+            family.reference_price = price
+            family.reference_currency = asset.currency
+            family.reference_quote_at = timestamp
+            point = _quote_point(asset.id, price, timestamp, quote)
+            if point is not None:
+                live_points.append(point)
+            counts["saved"] += 1
+        save_history_rows(db, live_points)
+    return counts
+
+
+def ingest_bulk_prices(public_ids=(), limit=None):
+    global _bulk_paused_until
+    if monotonic() < _bulk_paused_until:
+        return False
+
+    ordinary = _quote_mappings(public_ids)
+    query = (
+        select(FnoFamily.family_asset_id, FnoFamily.reference_symbol)
+        .join(Asset, Asset.id == FnoFamily.family_asset_id)
+        .where(Asset.category == "FNO_FAMILY", FnoFamily.reference_symbol.is_not(None))
+        .order_by(Asset.id)
+    )
+    if public_ids:
+        query = query.where(Asset.public_id.in_(public_ids))
+    with SessionLocal() as db:
+        references = db.execute(query).all()
+    symbols = list(dict.fromkeys(
+        [candidate.provider_symbol for candidate in ordinary] + [symbol for _, symbol in references]
+    ))[:limit]
+    if not symbols:
+        logger.warning("No matching Yahoo symbols for bulk quote refresh")
+        return False
+
+    counts = Counter()
+    checked = 0
+    for start in range(0, len(symbols), BULK_QUOTE_BATCH):
+        batch = symbols[start:start + BULK_QUOTE_BATCH]
+        checked_at = datetime.now(timezone.utc)
+        try:
+            quotes = get_bulk_quotes(batch)
+        except YahooQuoteRateLimit:
+            _bulk_paused_until = monotonic() + 300
+            logger.warning("Yahoo rate limited the quote sweep after %s symbols. Pausing for five minutes.", checked)
+            return False
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            logger.warning("Yahoo bulk quote refresh stopped after %s symbols: %s", checked, exc)
+            return False
+        batch_set = set(batch)
+        counts.update(_save_current_prices([
+            (row.mapping_id, row.provider_symbol, checked_at, None, quotes.get(row.provider_symbol))
+            for row in ordinary if row.provider_symbol in batch_set
+        ], bulk=True))
+        counts.update(_save_futures_quotes(
+            [(asset_id, symbol) for asset_id, symbol in references if symbol in batch_set], quotes,
+        ))
+        checked += len(batch)
+    logger.info(
+        "Yahoo bulk quotes: %s checked, %s saved, %s unchanged, %s kept newer, %s invalid, "
+        "%s unavailable, %s mapping changed",
+        checked, counts["saved"], counts["unchanged"], counts["kept_newer"], counts["invalid"],
+        counts["unavailable"], counts["mapping_changed"],
+    )
+    return bool(counts["saved"] or counts["unchanged"])
+
+
+def ingest_current_prices(public_ids=(), limit=None):
+    import yfinance as yf
+    from yfinance.exceptions import YFRateLimitError
+
+    yf.config.debug.hide_exceptions = False
+    candidates = _quote_mappings(public_ids)[:limit]
     if not candidates:
         logger.warning("No matching Yahoo mappings for the catalog refresh")
         return False
@@ -411,8 +585,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("public_ids", nargs="*")
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--from-history", action="store_true", help="Use individual Yahoo chart lookups for recovery")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    raise SystemExit(0 if ingest_current_prices(args.public_ids, args.limit) else 1)
+    refresh = ingest_current_prices if args.from_history else ingest_bulk_prices
+    raise SystemExit(0 if refresh(tuple(symbol.upper() for symbol in args.public_ids), args.limit) else 1)

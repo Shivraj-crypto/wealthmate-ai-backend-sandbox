@@ -14,7 +14,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from ..database import SessionLocal
 from ..models import Asset, AssetProviderSymbol, FnoFamily, HistorySync
-from .asset_history import daily_point, save_history
+from .asset_history import INTRADAY_INTERVAL_MINUTES, daily_point, save_history
 from .market_price_ingestion import INDIA, decimal_value, price_value, request_json
 from .mutual_fund_ingestion import MFAPI_URL
 from .stock_ingestion import (
@@ -118,6 +118,7 @@ def _yahoo_points(asset, symbol, frame, metadata, observed_at, interval):
         volume = decimal_value(str(raw.get("Volume")), scale=8, whole_digits=20)
         points.append({
             "recorded_at": recorded, "session_date": recorded.date(), "close": close,
+            "provisional": interval == "5m" and observed_at < recorded + timedelta(minutes=INTRADAY_INTERVAL_MINUTES),
             "volume": volume if volume is not None and volume >= 0 else None,
             **prices,
         })

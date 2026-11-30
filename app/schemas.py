@@ -31,6 +31,7 @@ class ChartPoint(BaseModel):
     recorded_at: datetime
     session_date: date
     price: float
+    provisional: bool = False
 
 
 class AssetChartResponse(BaseModel):

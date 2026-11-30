@@ -121,6 +121,7 @@ class AssetHistory(Base):
     volume = Column(Numeric(28, 8))
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     observed_at = Column(DateTime(timezone=True), nullable=False)
+    provisional = Column(Boolean, nullable=False, server_default=false())
 
     __table_args__ = (
         UniqueConstraint("asset_id", "interval", "provider", "recorded_at", name="uq_history_series_timestamp"),

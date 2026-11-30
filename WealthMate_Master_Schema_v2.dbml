@@ -383,6 +383,7 @@ Table history {
 
   created_at timestamptz [not null, default: `now()`]
   observed_at timestamptz [not null]
+  provisional boolean [not null, default: false] // Five-minute point awaiting a completed candle.
 
   indexes {
     (asset_id, interval, provider, recorded_at) [unique]

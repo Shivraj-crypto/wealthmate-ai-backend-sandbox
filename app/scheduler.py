@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timezone
 
 from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -8,22 +9,27 @@ from .services.derivative_ingestion import ingest_yahoo_derivatives
 from .services.history_ingestion import ingest_mfapi_history, ingest_yahoo_history
 from .services.market_price_ingestion import NEW_YORK
 from .services.mutual_fund_ingestion import INDIA, ingest_latest_navs
-from .services.stock_ingestion import ingest_current_prices, ingest_historical_prices
+from .services.stock_ingestion import ingest_bulk_prices, ingest_historical_prices
 
 
-scheduler = BackgroundScheduler(executors={"yahoo": ThreadPoolExecutor(1)})
+scheduler = BackgroundScheduler(executors={
+    "yahoo": ThreadPoolExecutor(1),
+    "quotes": ThreadPoolExecutor(1),
+})
 
 
 def start_scheduler():
     scheduler.add_job(
-        ingest_current_prices,
+        ingest_bulk_prices,
         "interval",
-        minutes=30,
+        minutes=1,
+        next_run_time=datetime.now(timezone.utc),
         id="current_prices",
         replace_existing=True,
         max_instances=1,
-        executor="yahoo",
-        misfire_grace_time=1800,
+        executor="quotes",
+        coalesce=True,
+        misfire_grace_time=55,
     )
 
     scheduler.add_job(

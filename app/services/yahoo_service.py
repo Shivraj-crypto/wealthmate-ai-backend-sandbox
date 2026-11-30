@@ -10,6 +10,7 @@ YAHOO_SYMBOL = re.compile(
     r"[A-Z.-]+|[A-Z0-9-]+(?:[.-][A-Z0-9-]+)*\.[A-Z]+|\^[A-Z0-9]+(?:-[A-Z0-9]+)*|[A-Z0-9]+[A-Z0-9.-]*=F"
 )
 MAX_QUOTE_BATCH = 25
+BULK_QUOTE_BATCH = 250
 
 
 class YahooQuoteRateLimit(RuntimeError):
@@ -91,6 +92,31 @@ def get_formatted_quotes(symbols):
         if isinstance(quote, dict) and quote.get("symbol") == symbol:
             results.append(format_quote(quote))
     return results
+
+
+def get_bulk_quotes(symbols):
+    """Use the provider's multi-symbol quote endpoint."""
+    symbols = list(dict.fromkeys(symbols))
+    if not symbols:
+        return {}
+    if len(symbols) > BULK_QUOTE_BATCH:
+        raise ValueError("Yahoo quote batch is too large")
+    try:
+        data = Ticker(symbols, formatted=False, timeout=10).quotes
+    except Exception as exc:
+        if getattr(getattr(exc, "response", None), "status_code", None) == 429 or _is_rate_limited(exc):
+            raise YahooQuoteRateLimit("Yahoo quote rate limit reached") from exc
+        raise
+    if _is_rate_limited(data) or (
+        isinstance(data, dict) and any(_is_rate_limited(data.get(symbol)) for symbol in symbols)
+    ):
+        raise YahooQuoteRateLimit("Yahoo quote rate limit reached")
+    if not isinstance(data, dict) or not any(symbol in data for symbol in symbols):
+        raise ValueError("Yahoo returned no matching quote data")
+    return {
+        symbol: {**data[symbol], "symbol": symbol}
+        for symbol in symbols if isinstance(data.get(symbol), dict) and "regularMarketPrice" in data[symbol]
+    }
 
 
 def get_historical_prices(symbols, period="1d", interval="5m"):
