@@ -14,7 +14,7 @@ from .schemas import (
     AssetChartResponse, AssetPriceResponse, CatalogAssetResponse, FixedIncomeQuote,
     NewsArticle, NewsMarket, NewsPage,
 )
-from .services.asset_history import CHART_RANGES, chart_history
+from .services.asset_history import CHART_RANGES, chart_history, quote_baselines
 from .services.ingestion_throttle import YAHOO
 from .services.market_sessions import SESSION_CATEGORIES, quote_window
 from .services.news_service import NEWS_FEED_SIZE
@@ -199,10 +199,21 @@ def get_asset_price(
         asset = matches[0]
 
     family = db.get(FnoFamily, asset.id) if asset.category == "FNO_FAMILY" else None
-    return _price_payload(asset, datetime.now(timezone.utc), family)
+    baseline = quote_baselines(db, [asset]).get(asset.id)
+    return _price_payload(asset, datetime.now(timezone.utc), family, baseline)
 
 
-def _price_payload(asset, now, family=None):
+def _price_payload(asset, now, family=None, history_baseline=None):
+    previous_close = asset.previous_close
+    daily_change = asset.change_percent / 100 if asset.change_percent is not None else None
+    monthly_change = None
+    if asset.category == "MUTUAL_FUND" and daily_change is None:
+        if previous_close is None:
+            previous_close = history_baseline
+        if previous_close is not None and previous_close > 0 and asset.current_price is not None:
+            daily_change = (asset.current_price - previous_close) / previous_close
+    if asset.category == "CRYPTO" and history_baseline is not None:
+        monthly_change = (asset.current_price - history_baseline) / history_baseline
     reference_quote = None
     if family is not None and family.reference_price is not None:
         reference_quote = {
@@ -225,8 +236,9 @@ def _price_payload(asset, now, family=None):
         "market_state": asset.market_state,
         "quote_status": asset.quote_status,
         "current_price": asset.current_price,
-        "current_change_percent": asset.change_percent / 100 if asset.change_percent is not None else None,
-        "previous_close": asset.previous_close,
+        "current_change_percent": daily_change,
+        "month_change_percent": monthly_change,
+        "previous_close": previous_close,
         "open": asset.open,
         "day_high": asset.high,
         "day_low": asset.low,
@@ -268,9 +280,14 @@ def get_asset_catalog(
     symbols = defaultdict(set)
     for asset_id, symbol in mappings:
         symbols[asset_id].add(symbol)
+    baselines = quote_baselines(db, (asset for asset, _, _ in rows))
     now = datetime.now(timezone.utc)
     return [
-        {**_price_payload(asset, now, family), "provider_symbols": sorted(symbols[asset.id]), "bond_type": bond_type}
+        {
+            **_price_payload(asset, now, family, baselines.get(asset.id)),
+            "provider_symbols": sorted(symbols[asset.id]),
+            "bond_type": bond_type,
+        }
         for asset, family, bond_type in rows
     ]
 

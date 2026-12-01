@@ -1,9 +1,10 @@
 """Storage and chart queries shared by the asset history feeds."""
 
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from dateutil.relativedelta import relativedelta
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import DateTime, Integer, String, and_, column, func, or_, select, true, values
 from sqlalchemy.dialects.postgresql import insert
 
 from ..fixed_income import TREASURY_YIELDS
@@ -13,6 +14,50 @@ from ..models import AssetHistory, AssetProviderSymbol, FnoFamily, HistorySync
 CHART_RANGES = {"1D": 0, "1M": 1, "3M": 3, "1Y": 12, "5Y": 60}
 INTRADAY_INTERVAL_MINUTES = 5
 BAR_FIELDS = ("recorded_at", "session_date", "open", "high", "low", "close", "adjusted_close", "volume")
+
+
+def quote_baselines(db, assets):
+    """Find the prior daily NAV or the close one calendar month before a crypto quote."""
+    cutoffs = []
+    for asset in assets:
+        if asset.quote_timestamp is None or asset.current_price is None or asset.current_price <= 0:
+            continue
+        if asset.category == "CRYPTO":
+            day = asset.quote_timestamp.astimezone(timezone.utc).date()
+            target = datetime.combine(day - relativedelta(months=1), time.min, timezone.utc)
+            cutoffs.append((asset.id, "YAHOO", target + timedelta(days=1), target - timedelta(days=7)))
+        elif asset.category == "MUTUAL_FUND" and asset.change_percent is None and asset.previous_close is None:
+            indian = asset.market == "IN"
+            zone = ZoneInfo("Asia/Kolkata" if indian else "America/New_York")
+            nav_date = asset.quote_timestamp.astimezone(zone).date()
+            before = datetime.combine(nav_date, time.min, zone)
+            cutoffs.append((asset.id, "MFAPI" if indian else "YAHOO", before, datetime.min.replace(tzinfo=timezone.utc)))
+    if not cutoffs:
+        return {}
+
+    targets = values(
+        column("asset_id", Integer), column("provider", String),
+        column("before", DateTime(timezone=True)), column("earliest", DateTime(timezone=True)),
+        name="quote_history_targets",
+    ).data(cutoffs)
+    history = AssetHistory
+    baseline = (
+        select(history.close)
+        .where(
+            history.asset_id == targets.c.asset_id,
+            history.provider == targets.c.provider,
+            history.interval == "1d",
+            history.recorded_at < targets.c.before,
+            history.recorded_at >= targets.c.earliest,
+            history.close > 0,
+        )
+        .order_by(history.recorded_at.desc())
+        .limit(1)
+        .lateral()
+    )
+    return dict(db.execute(
+        select(targets.c.asset_id, baseline.c.close).select_from(targets.join(baseline, true()))
+    ).all())
 
 
 def daily_point(session_date, close, zone):

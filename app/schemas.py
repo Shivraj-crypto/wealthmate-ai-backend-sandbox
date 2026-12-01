@@ -70,6 +70,7 @@ class AssetPriceResponse(BaseModel):
     quote_status: str
     current_price: float | None
     current_change_percent: float | None
+    month_change_percent: float | None = None
     previous_close: float | None
     open: float | None
     day_high: float | None
