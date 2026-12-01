@@ -133,21 +133,41 @@ def chart_history(db, asset, chart_range):
         return result
 
     provider, timestamp, session_date, observed_at, provisional = latest
-    query = select(history.recorded_at, history.session_date, history.close, history.provisional).where(
-        *criteria, history.provider == provider, history.recorded_at <= timestamp,
-    ).order_by(history.recorded_at)
+    series = (*criteria, history.provider == provider, history.recorded_at <= timestamp)
+    query = select(
+        history.recorded_at, history.session_date, history.close, history.provisional, history.observed_at,
+    ).where(*series).order_by(history.recorded_at)
     if interval == "5m":
         if asset.category in ("CRYPTO", "COMMODITY", "FUTURE") or is_reference:
             query = query.where(history.recorded_at > timestamp - timedelta(days=1))
         else:
-            query = query.where(
-                history.recorded_at > timestamp - timedelta(hours=30), history.session_date == session_date,
+            # A single snapshot from a newer session cannot draw a chart. Keep
+            # the candles on the same provider and trading date.
+            usable_session = db.scalar(
+                select(history.session_date).where(*series)
+                .group_by(history.session_date).having(func.count() >= 2)
+                .order_by(history.session_date.desc()).limit(1)
+            )
+            if usable_session is None:
+                return result
+            query = query.where(history.session_date == usable_session)
+            result.update(session_date=usable_session, is_previous_session=usable_session < session_date)
+            result["baseline_price"] = db.scalar(
+                select(history.close).where(
+                    history.asset_id == asset.id, history.interval == "1d",
+                    history.provider == provider, history.session_date < usable_session,
+                ).order_by(history.session_date.desc(), history.recorded_at.desc()).limit(1)
             )
     else:
         first_session = session_date - relativedelta(months=CHART_RANGES[chart_range])
         query = query.where(history.session_date >= first_session)
 
     points = db.execute(query).all()
+    if interval == "5m" and len(points) < 2:
+        return result
+    if interval == "5m":
+        end = points[-1]
+        timestamp, observed_at, provisional = end.recorded_at, end.observed_at, end.provisional
     if chart_range == "5Y":
         weekly = {}
         for point in points:

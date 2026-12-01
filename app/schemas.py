@@ -70,10 +70,22 @@ class AssetPriceResponse(BaseModel):
     quote_status: str
     current_price: float | None
     current_change_percent: float | None
+    previous_close: float | None
+    open: float | None
+    day_high: float | None
+    day_low: float | None
+    volume: float | None
+    week_52_high: float | None
+    week_52_low: float | None
     price_updated_at: datetime | None
     quote_timestamp: datetime | None
     quote_age_seconds: int | None
     reference_quote: ReferenceQuote | None
+
+
+class CatalogAssetResponse(AssetPriceResponse):
+    provider_symbols: list[str]
+    bond_type: str | None
 
 
 class FixedIncomeQuote(AssetPriceResponse):
@@ -97,4 +109,7 @@ class AssetChartResponse(BaseModel):
     status: str
     provider: str | None
     as_of: datetime | None
+    session_date: date | None = None
+    is_previous_session: bool = False
+    baseline_price: float | None = None
     points: list[ChartPoint]

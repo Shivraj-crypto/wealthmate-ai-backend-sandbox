@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Annotated
 
@@ -9,7 +10,10 @@ from .database import SessionLocal
 from .fixed_income import FIXED_INCOME, TREASURY_YIELDS
 from .models import Asset, AssetProviderSymbol, Bond, FnoFamily, IngestionProviderState, News, NewsAsset
 from .scheduler import INGESTION_LOCK_ID
-from .schemas import AssetChartResponse, AssetPriceResponse, FixedIncomeQuote, NewsArticle, NewsMarket, NewsPage
+from .schemas import (
+    AssetChartResponse, AssetPriceResponse, CatalogAssetResponse, FixedIncomeQuote,
+    NewsArticle, NewsMarket, NewsPage,
+)
 from .services.asset_history import CHART_RANGES, chart_history
 from .services.ingestion_throttle import YAHOO
 from .services.market_sessions import SESSION_CATEGORIES, quote_window
@@ -194,23 +198,20 @@ def get_asset_price(
             })
         asset = matches[0]
 
-    now = datetime.now(timezone.utc)
+    family = db.get(FnoFamily, asset.id) if asset.category == "FNO_FAMILY" else None
+    return _price_payload(asset, datetime.now(timezone.utc), family)
+
+
+def _price_payload(asset, now, family=None):
     reference_quote = None
-    if asset.category == "FNO_FAMILY":
-        family = db.get(FnoFamily, asset.id)
-        if family is not None and family.reference_price is not None:
-            reference_quote = {
-                "symbol": family.reference_symbol,
-                "currency": family.reference_currency,
-                "price": family.reference_price,
-                "quote_timestamp": family.reference_quote_at,
-                "quote_age_seconds": _quote_age(family.reference_quote_at, now),
-            }
-
-    return _price_payload(asset, now, reference_quote)
-
-
-def _price_payload(asset, now, reference_quote=None):
+    if family is not None and family.reference_price is not None:
+        reference_quote = {
+            "symbol": family.reference_symbol,
+            "currency": family.reference_currency,
+            "price": family.reference_price,
+            "quote_timestamp": family.reference_quote_at,
+            "quote_age_seconds": _quote_age(family.reference_quote_at, now),
+        }
     return {
         "id": asset.id,
         "public_id": asset.public_id,
@@ -225,11 +226,53 @@ def _price_payload(asset, now, reference_quote=None):
         "quote_status": asset.quote_status,
         "current_price": asset.current_price,
         "current_change_percent": asset.change_percent / 100 if asset.change_percent is not None else None,
+        "previous_close": asset.previous_close,
+        "open": asset.open,
+        "day_high": asset.high,
+        "day_low": asset.low,
+        "volume": asset.volume,
+        "week_52_high": asset.week_52_high,
+        "week_52_low": asset.week_52_low,
         "price_updated_at": asset.ingested_at,
         "quote_timestamp": asset.quote_timestamp,
         "quote_age_seconds": _quote_age(asset.quote_timestamp, now),
         "reference_quote": reference_quote,
     }
+
+
+@router.get("/assets", response_model=list[CatalogAssetResponse])
+def get_asset_catalog(
+    db: db_dependency_injection,
+    ids: Annotated[list[str] | None, Query(max_length=100)] = None,
+):
+    """Return the mobile catalog, or a batch selected by canonical asset IDs."""
+    query = (
+        select(Asset, FnoFamily, Bond.bond_type)
+        .outerjoin(FnoFamily, FnoFamily.family_asset_id == Asset.id)
+        .outerjoin(Bond, Bond.asset_id == Asset.id)
+        .order_by(Asset.public_id)
+    )
+    if ids is not None:
+        query = query.where(Asset.public_id.in_({key.strip().upper() for key in ids}))
+    rows = db.execute(query).all()
+    if not rows:
+        return []
+
+    mappings = db.execute(
+        select(AssetProviderSymbol.asset_id, AssetProviderSymbol.provider_symbol)
+        .where(
+            AssetProviderSymbol.is_active.is_(True),
+            AssetProviderSymbol.asset_id.in_([asset.id for asset, _, _ in rows]),
+        )
+    )
+    symbols = defaultdict(set)
+    for asset_id, symbol in mappings:
+        symbols[asset_id].add(symbol)
+    now = datetime.now(timezone.utc)
+    return [
+        {**_price_payload(asset, now, family), "provider_symbols": sorted(symbols[asset.id]), "bond_type": bond_type}
+        for asset, family, bond_type in rows
+    ]
 
 
 @router.get("/assets/bonds", response_model=list[FixedIncomeQuote])

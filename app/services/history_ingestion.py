@@ -9,15 +9,16 @@ from threading import Event
 from time import sleep
 from urllib.error import HTTPError, URLError
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from ..database import SessionLocal
 from ..fixed_income import TREASURY_YIELDS
-from ..models import Asset, AssetProviderSymbol, FnoFamily, HistorySync
+from ..models import Asset, AssetHistory, AssetProviderSymbol, FnoFamily, HistorySync
 from .asset_history import INTRADAY_INTERVAL_MINUTES, daily_point, save_history
 from .ingestion_throttle import pause_yahoo, yahoo_paused
 from .market_price_ingestion import INDIA, decimal_value, price_value, request_json
+from .market_sessions import SESSION_CATEGORIES
 from .mutual_fund_ingestion import MFAPI_URL
 from .stock_ingestion import (
     BATCH_COOLDOWN_SECONDS, REQUEST_SPACING_SECONDS, YAHOO_HISTORY_PERIODS,
@@ -29,6 +30,29 @@ from .yahoo_service import MAX_QUOTE_BATCH, YAHOO_HISTORY_SESSION, YahooQuoteRat
 logger = logging.getLogger(__name__)
 HISTORY_DOWNLOAD_WORKERS = 4
 HISTORY_REQUEST_SPACING_SECONDS = 0.25
+
+
+def _thin_recent_sessions(db):
+    now = datetime.now(timezone.utc)
+    history = AssetHistory
+    cutoff = now - timedelta(hours=36)
+    latest_session = (
+        select(history.asset_id.label("asset_id"), func.max(history.session_date).label("session_date"))
+        .where(history.provider == "YAHOO", history.interval == "5m", history.recorded_at >= cutoff)
+        .group_by(history.asset_id).subquery()
+    )
+    return dict(db.execute(
+        select(history.asset_id, func.max(history.observed_at))
+        .join(latest_session, (history.asset_id == latest_session.c.asset_id)
+              & (history.session_date == latest_session.c.session_date))
+        .join(Asset, history.asset_id == Asset.id)
+        .where(
+            history.provider == "YAHOO", history.interval == "5m",
+            Asset.category.in_(SESSION_CATEGORIES),
+        )
+        .group_by(history.asset_id)
+        .having(func.count() < 2, func.bool_and(history.provisional))
+    ).all())
 
 
 def _targets(provider, interval, public_ids, limit, *, unchecked_only=False):
@@ -64,6 +88,7 @@ def _targets(provider, interval, public_ids, limit, *, unchecked_only=False):
                 select(HistorySync).where(HistorySync.provider == provider, HistorySync.interval == interval)
             )
         }
+        thin = _thin_recent_sessions(db) if provider == "YAHOO" and interval == "5m" and limit and not public_ids else {}
     empty = datetime.min.replace(tzinfo=timezone.utc)
     ordered = [
         (asset, symbol, check if check and check.provider_symbol == symbol else None)
@@ -73,7 +98,13 @@ def _targets(provider, interval, public_ids, limit, *, unchecked_only=False):
         ordered = [item for item in ordered if item[2] is None or not item[2].backfilled]
     if unchecked_only:
         ordered = [item for item in ordered if item[2] is None]
-    ordered.sort(key=lambda item: (item[2].checked_at if item[2] else empty, item[0].id))
+    def priority(item):
+        asset, _, check = item
+        checked_at = check.checked_at if check else empty
+        thin_since = thin.get(asset.id, empty)
+        return (thin_since <= checked_at, checked_at, asset.id)
+
+    ordered.sort(key=priority)
     return ordered[:limit]
 
 
