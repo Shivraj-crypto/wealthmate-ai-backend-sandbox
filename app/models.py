@@ -9,6 +9,7 @@ from sqlalchemy import (
     Float,
     DateTime,
     UniqueConstraint,
+    Uuid,
     Index,
     func,
     Text,
@@ -102,6 +103,50 @@ class Asset(Base):
             name="ck_assets_no_generated_fno_contracts",
         ),
     )
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    firebase_uid = Column(String(128), nullable=False, unique=True)
+    email = Column(String(320), index=True)
+    display_name = Column(String(150))
+    photo_url = Column(Text)
+    email_verified = Column(Boolean, nullable=False, server_default=false())
+    is_active = Column(Boolean, nullable=False, server_default=true())
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    last_login_at = Column(DateTime(timezone=True))
+
+
+class UserAssetBookmark(Base):
+    __tablename__ = "user_asset_bookmarks"
+
+    user_id = Column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    asset_id = Column(Integer, ForeignKey("assets.id", ondelete="CASCADE"), primary_key=True, index=True)
+    position = Column(Integer, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("user_id", "position", name="uq_user_bookmark_position"),)
+
+
+class AssetProfile(Base):
+    __tablename__ = "asset_profiles"
+
+    profile_id = Column(Integer, primary_key=True)
+    asset_id = Column(Integer, ForeignKey("assets.id", ondelete="CASCADE"), nullable=False, unique=True)
+    provider_symbol = Column(String(150), nullable=False)
+    description = Column(Text)
+    sector = Column(String(100))
+    industry = Column(String(150))
+    market_cap = Column(Numeric(28, 2))
+    trailing_pe = Column(Numeric(18, 6))
+    dividend_yield = Column(Numeric(18, 8))
+    recommendation_mean = Column(Numeric(4, 2))
+    recommendation_key = Column(String(24))
+    analyst_count = Column(Integer)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
 
 
 class AssetHistory(Base):

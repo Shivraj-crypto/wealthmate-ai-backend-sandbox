@@ -11,10 +11,11 @@ from .fixed_income import FIXED_INCOME, TREASURY_YIELDS
 from .models import Asset, AssetProviderSymbol, Bond, FnoFamily, IngestionProviderState, News, NewsAsset
 from .scheduler import INGESTION_LOCK_ID
 from .schemas import (
-    AssetChartResponse, AssetPriceResponse, CatalogAssetResponse, FixedIncomeQuote,
+    AssetChartResponse, AssetPriceResponse, AssetProfileResponse, CatalogAssetResponse, FixedIncomeQuote,
     NewsArticle, NewsMarket, NewsPage,
 )
 from .services.asset_history import CHART_RANGES, chart_history, quote_baselines
+from .services.asset_profiles import get_asset_profile
 from .services.ingestion_throttle import YAHOO
 from .services.market_sessions import SESSION_CATEGORIES, quote_window
 from .services.news_service import NEWS_FEED_SIZE
@@ -306,6 +307,14 @@ def get_fixed_income(db: db_dependency_injection):
         for asset, bond_type in rows
     }
     return [quotes[ticker] for ticker in FIXED_INCOME if ticker in quotes]
+
+
+@router.get("/assets/{public_id}/profile", response_model=AssetProfileResponse)
+def get_market_profile(db: db_dependency_injection, public_id: str):
+    asset = db.scalar(select(Asset).where(Asset.public_id == public_id.strip().upper()))
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return get_asset_profile(db, asset)
 
 
 @router.get("/assets/{public_id}/history", response_model=AssetChartResponse)

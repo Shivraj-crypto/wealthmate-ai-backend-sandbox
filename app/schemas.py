@@ -93,6 +93,26 @@ class FixedIncomeQuote(AssetPriceResponse):
     bond_type: str
 
 
+class AssetProfileResponse(BaseModel):
+    public_id: str
+    category: str
+    market: str
+    exchange: str
+    description: str | None
+    sector: str | None
+    industry: str | None
+    market_cap: float | None
+    trailing_pe: float | None
+    dividend_yield: float | None
+    recommendation_mean: float | None
+    recommendation_key: str | None
+    analyst_count: int | None
+    week_52_high: float | None
+    week_52_low: float | None
+    status: Literal["available", "pending", "unsupported"]
+    updated_at: datetime | None
+
+
 class ChartPoint(BaseModel):
     recorded_at: datetime
     session_date: date

@@ -1,0 +1,172 @@
+"""Read asset profiles from PostgreSQL and refresh them from Yahoo when needed."""
+
+import logging
+from datetime import datetime, timedelta, timezone
+from threading import Lock
+from time import monotonic
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
+from yahooquery import Ticker
+from yahooquery.session_management import setup_session
+
+from ..models import AssetHistory, AssetProfile, AssetProviderSymbol
+from .ingestion_throttle import YAHOO, pause_yahoo, yahoo_paused
+from .market_price_ingestion import decimal_value
+from .stock_ingestion import yahoo_price_divisor
+from .yahoo_service import YahooQuoteRateLimit, YahooSession, _is_rate_limited
+
+
+logger = logging.getLogger(__name__)
+PROFILE_TTL = timedelta(days=1)
+REFRESH_INTERVAL = 3
+refresh_lock = Lock()
+next_refresh = 0.0
+
+
+def text_field(raw, limit):
+    return raw.strip()[:limit] or None if isinstance(raw, str) else None
+
+
+def count_field(raw):
+    return raw if type(raw) is int and 0 < raw < 2**31 else None
+
+
+def parse_profile(raw, category):
+    profile = raw.get("assetProfile") or raw.get("summaryProfile") or {}
+    fund = (raw.get("fundProfile") or {}).get("fundSummary") or {}
+    detail = raw.get("summaryDetail") or {}
+    financial = raw.get("financialData") or {}
+    price = raw.get("price") or {}
+    cap = decimal_value(detail.get("marketCap", price.get("marketCap")), 2, 24)
+    trailing_pe = decimal_value(detail.get("trailingPE"), 6, 12)
+    dividend_yield = decimal_value(detail.get("dividendYield"), 8, 10)
+    mean = key = count = None
+    if category == "STOCK":
+        mean = decimal_value(financial.get("recommendationMean"), 2, 1)
+        if mean is not None and not 1 <= mean <= 5:
+            mean = None
+        key = text_field(financial.get("recommendationKey"), 24)
+        if key not in ("strong_buy", "buy", "hold", "sell", "strong_sell"):
+            key = None
+        count = count_field(financial.get("numberOfAnalystOpinions"))
+        if mean is None and key is None:
+            trend = (raw.get("recommendationTrend") or {}).get("trend", [])
+            current = next((item for item in trend if item.get("period") == "0m"), {})
+            counts = [count_field(current.get(name)) or 0 for name in ("strongBuy", "buy", "hold", "sell", "strongSell")]
+            count = count_field(sum(counts))
+            if count:
+                mean = decimal_value(sum(i * value for i, value in enumerate(counts, 1)) / count, 2, 1)
+    return {
+        "description": text_field(profile.get("longBusinessSummary") or fund.get("longBusinessSummary"), 16000),
+        "sector": text_field(profile.get("sector"), 100),
+        "industry": text_field(profile.get("industry"), 150),
+        # Yahoo reports market capitalization in major currency units, even for GBp quotes.
+        "market_cap": cap if cap is not None and cap > 0 else None,
+        "trailing_pe": trailing_pe,
+        "dividend_yield": dividend_yield if dividend_yield is not None and dividend_yield >= 0 else None,
+        "recommendation_mean": mean,
+        "recommendation_key": key,
+        "analyst_count": count if mean is not None or key else None,
+    }
+
+
+def fetch_profile(asset, symbol):
+    modules = ["price", "summaryDetail"]
+    if asset.category == "STOCK":
+        modules += ["assetProfile", "financialData", "recommendationTrend"]
+    elif asset.category in ("ETF", "MUTUAL_FUND"):
+        modules += ["fundProfile", "summaryProfile"]
+    with YahooSession(impersonate="chrome", timeout=(3, 6)) as session:
+        setup_session(session)
+        data = Ticker(symbol, formatted=False, session=session, retry=0).get_modules(modules)
+    raw = data.get(symbol) if isinstance(data, dict) else None
+    if _is_rate_limited(raw) or _is_rate_limited(data):
+        raise YahooQuoteRateLimit("Yahoo profile rate limit reached")
+    if not isinstance(raw, dict) or not isinstance(raw.get("price"), dict):
+        raise ValueError("Yahoo profile did not identify the asset")
+    price = raw["price"]
+    if price.get("symbol") != symbol:
+        raise ValueError("Yahoo returned a different asset profile")
+    yahoo_price_divisor(asset, symbol, {
+        "symbol": price.get("symbol"),
+        "instrumentType": price.get("quoteType"),
+        "exchangeName": price.get("exchange"),
+        "currency": price.get("currency"),
+    })
+    return parse_profile(raw, asset.category)
+
+
+def history_range(db, asset_id, provider):
+    if not provider:
+        return None, None
+    series = select(AssetHistory.recorded_at).where(
+        AssetHistory.asset_id == asset_id, AssetHistory.interval == "1d", AssetHistory.provider == provider,
+    )
+    latest = db.scalar(series.order_by(AssetHistory.recorded_at.desc()).limit(1))
+    if latest is None or latest < datetime.now(timezone.utc) - timedelta(days=30):
+        return None, None
+    values = db.execute(
+        select(
+            func.max(func.coalesce(AssetHistory.high, AssetHistory.close)),
+            func.min(func.coalesce(AssetHistory.low, AssetHistory.close)),
+        )
+        .where(
+            AssetHistory.asset_id == asset_id, AssetHistory.interval == "1d", AssetHistory.provider == provider,
+            AssetHistory.recorded_at >= latest - timedelta(weeks=52),
+        )
+    ).one()
+    return tuple(values)
+
+
+def get_asset_profile(db, asset):
+    global next_refresh
+    mapping = db.scalars(
+        select(AssetProviderSymbol).where(
+            AssetProviderSymbol.asset_id == asset.id, AssetProviderSymbol.is_primary.is_(True),
+            AssetProviderSymbol.is_active.is_(True),
+        ).order_by(AssetProviderSymbol.id)
+    ).first()
+    current = db.scalar(select(AssetProfile).where(AssetProfile.asset_id == asset.id))
+    symbol = mapping.provider_symbol if mapping and mapping.provider == YAHOO else None
+    if current and current.provider_symbol != symbol:
+        current = None
+    now = datetime.now(timezone.utc)
+    needs_refresh = symbol and (current is None or now - current.updated_at >= PROFILE_TTL)
+    if needs_refresh and monotonic() >= next_refresh and refresh_lock.acquire(blocking=False):
+        try:
+            if not yahoo_paused():
+                next_refresh = monotonic() + REFRESH_INTERVAL
+                values = fetch_profile(asset, symbol)
+                values.update(provider_symbol=symbol, updated_at=now)
+                statement = insert(AssetProfile).values(asset_id=asset.id, **values)
+                current = db.scalars(
+                    statement.on_conflict_do_update(index_elements=[AssetProfile.asset_id], set_=values)
+                    .returning(AssetProfile),
+                    execution_options={"populate_existing": True},
+                ).one()
+                db.commit()
+        except YahooQuoteRateLimit as exc:
+            pause_yahoo(exc)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning("Asset profile unavailable for %s: %s", asset.public_id, exc)
+        finally:
+            refresh_lock.release()
+
+    provider = mapping.provider if mapping else None
+    high, low = history_range(db, asset.id, provider)
+    fields = (
+        "description", "sector", "industry", "market_cap", "trailing_pe", "dividend_yield",
+        "recommendation_mean", "recommendation_key", "analyst_count",
+    )
+    return {
+        **{field: getattr(current, field, None) for field in fields},
+        "public_id": asset.public_id,
+        "category": asset.category,
+        "market": asset.market,
+        "exchange": asset.exchange,
+        "week_52_high": high,
+        "week_52_low": low,
+        "status": "available" if current else "pending" if symbol else "unsupported",
+        "updated_at": current.updated_at if current else None,
+    }
