@@ -8,6 +8,7 @@ from math import isclose
 from time import sleep
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from curl_cffi.requests.exceptions import RequestException
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session, aliased
 
@@ -15,19 +16,21 @@ from ..database import SessionLocal
 from ..fixed_income import TREASURY_YIELDS
 from ..models import Asset, AssetProviderSymbol, FnoFamily, HistoricalPrice, Stock
 from .asset_history import quote_point, save_history_rows
+from .database_retry import retry_deadlocked_write
 from .ingestion_throttle import pause_yahoo, yahoo_paused
 from .market_price_ingestion import MASSIVE, NEW_YORK, decimal_value, price_value, quote_timestamp
 from .market_sessions import quote_window
 from .stock_symbols import get_stock_symbols
 from .yahoo_service import (
     BULK_QUOTE_BATCH, MAX_QUOTE_BATCH, YAHOO_HISTORY_SESSION, YahooQuoteRateLimit,
-    get_bulk_quotes, get_historical_prices,
+    bulk_quote_client, get_historical_prices, is_yahoo_transport_failure,
 )
 
 
 logger = logging.getLogger(__name__)
 REQUEST_SPACING_SECONDS = 0.5
 BATCH_COOLDOWN_SECONDS = 8
+YAHOO_COMMODITY_ALIASES = {"CT=F", "HO=F", "NG=F", "PA=F", "RB=F"}
 # The USD Fairfax listing can go several sessions without trading.
 YAHOO_HISTORY_PERIODS = {"FFH-U.TO": "1mo"}
 YAHOO_INSTRUMENT_TYPES = {
@@ -66,8 +69,8 @@ def yahoo_price_divisor(asset, symbol, metadata, expected_type=None):
     if metadata.get("symbol") != symbol:
         raise ValueError("Yahoo returned a different symbol")
     instrument = metadata.get("instrumentType")
-    # Yahoo's Cotton benchmark is a NYMEX alias linked to ICE Cotton No. 2.
-    if asset.category == "COMMODITY" and symbol == "CT=F" and instrument == "ALTSYMBOL":
+    # Yahoo can classify these known rolling commodity futures as aliases.
+    if asset.category == "COMMODITY" and symbol in YAHOO_COMMODITY_ALIASES and instrument == "ALTSYMBOL":
         instrument = "FUTURE"
     # Yahoo labels some NSE-listed ETFs as equities, including the BeES funds.
     if (
@@ -196,6 +199,7 @@ def _replaces_massive_close(asset, timestamp, checked_at, matches_daily_close):
     )
 
 
+@retry_deadlocked_write
 def _save_current_prices(results, *, bulk=False, close_checks=None):
     counts = Counter()
     if not results:
@@ -208,7 +212,8 @@ def _save_current_prices(results, *, bulk=False, close_checks=None):
             _yfinance_mappings(Asset, AssetProviderSymbol)
             .where(AssetProviderSymbol.id.in_(by_mapping_id))
             .order_by(Asset.id)
-            .with_for_update(of=(Asset, AssetProviderSymbol)),
+            # These writes keep the row identity intact. Allow the history FK's KEY SHARE lock.
+            .with_for_update(of=(Asset, AssetProviderSymbol), key_share=True),
         ).all()
         counts["mapping_changed"] = len(results) - len(rows)
         massive_assets = set(db.scalars(
@@ -332,6 +337,7 @@ def _quote_mappings(public_ids):
     return list(by_asset.values())
 
 
+@retry_deadlocked_write
 def _save_futures_quotes(targets, quotes):
     by_id = dict(targets)
     if not by_id:
@@ -376,6 +382,18 @@ def _save_futures_quotes(targets, quotes):
     return counts
 
 
+def _fetch_quote_batch(fetch, batch):
+    try:
+        return fetch(batch)
+    except RequestException as exc:
+        if not is_yahoo_transport_failure(exc):
+            raise
+        sleep(1)
+        if yahoo_paused():
+            raise
+        return fetch(batch)
+
+
 def ingest_bulk_prices(public_ids=(), limit=None, *, market_hours=False):
     if yahoo_paused():
         return False
@@ -411,33 +429,35 @@ def ingest_bulk_prices(public_ids=(), limit=None, *, market_hours=False):
         return False
 
     counts = Counter()
-    checked = 0
-    for start in range(0, len(symbols), BULK_QUOTE_BATCH):
-        if yahoo_paused():
-            return False
-        batch = symbols[start:start + BULK_QUOTE_BATCH]
-        checked_at = datetime.now(timezone.utc)
-        try:
-            quotes = get_bulk_quotes(batch)
-        except YahooQuoteRateLimit as exc:
-            pause_yahoo(exc)
-            return False
-        except (KeyError, TypeError, ValueError, OSError) as exc:
-            logger.warning("Yahoo bulk quote refresh stopped after %s symbols: %s", checked, exc)
-            return False
-        batch_set = set(batch)
-        counts.update(_save_current_prices([
-            (row.mapping_id, row.provider_symbol, checked_at, None, quotes.get(row.provider_symbol))
-            for row in ordinary if row.provider_symbol in batch_set
-        ], bulk=True, close_checks=close_checks))
-        counts.update(_save_futures_quotes(
-            [(asset_id, symbol) for asset_id, symbol in references if symbol in batch_set], quotes,
-        ))
-        checked += len(batch)
+    checked = failed = 0
+    with bulk_quote_client() as fetch:
+        for start in range(0, len(symbols), BULK_QUOTE_BATCH):
+            if yahoo_paused():
+                return False
+            batch = symbols[start:start + BULK_QUOTE_BATCH]
+            checked_at = datetime.now(timezone.utc)
+            try:
+                quotes = _fetch_quote_batch(fetch, batch)
+            except YahooQuoteRateLimit as exc:
+                pause_yahoo(exc)
+                return False
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                failed += len(batch)
+                logger.warning("Yahoo quote batch %s-%s failed; continuing: %s", start + 1, start + len(batch), exc)
+                continue
+            batch_set = set(batch)
+            counts.update(_save_current_prices([
+                (row.mapping_id, row.provider_symbol, checked_at, None, quotes.get(row.provider_symbol))
+                for row in ordinary if row.provider_symbol in batch_set
+            ], bulk=True, close_checks=close_checks))
+            counts.update(_save_futures_quotes(
+                [(asset_id, symbol) for asset_id, symbol in references if symbol in batch_set], quotes,
+            ))
+            checked += len(batch)
     logger.info(
-        "Yahoo bulk quotes: %s checked, %s saved, %s unchanged, %s kept newer, %s invalid, "
-        "%s unavailable, %s mapping changed",
-        checked, counts["saved"], counts["unchanged"], counts["kept_newer"], counts["invalid"],
+        "Yahoo bulk quotes: %s checked, %s skipped after batch failure, %s saved, %s unchanged, "
+        "%s kept newer, %s invalid, %s unavailable, %s mapping changed",
+        checked, failed, counts["saved"], counts["unchanged"], counts["kept_newer"], counts["invalid"],
         counts["unavailable"], counts["mapping_changed"],
     )
     return bool(counts["saved"] or counts["unchanged"])

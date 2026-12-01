@@ -16,6 +16,7 @@ from ..database import SessionLocal
 from ..fixed_income import TREASURY_YIELDS
 from ..models import Asset, AssetHistory, AssetProviderSymbol, FnoFamily, HistorySync
 from .asset_history import INTRADAY_INTERVAL_MINUTES, daily_point, save_history
+from .database_retry import retry_deadlocked_write
 from .ingestion_throttle import pause_yahoo, yahoo_paused
 from .market_price_ingestion import INDIA, decimal_value, price_value, request_json
 from .market_sessions import SESSION_CATEGORIES
@@ -24,7 +25,7 @@ from .stock_ingestion import (
     BATCH_COOLDOWN_SECONDS, REQUEST_SPACING_SECONDS, YAHOO_HISTORY_PERIODS,
     _yfinance_mappings, yahoo_bar_price, yahoo_price_divisor,
 )
-from .yahoo_service import MAX_QUOTE_BATCH, YAHOO_HISTORY_SESSION, YahooQuoteRateLimit
+from .yahoo_service import MAX_QUOTE_BATCH, YAHOO_HISTORY_SESSION, YahooQuoteRateLimit, is_yahoo_transport_failure
 
 
 logger = logging.getLogger(__name__)
@@ -108,8 +109,12 @@ def _targets(provider, interval, public_ids, limit, *, unchecked_only=False):
     return ordered[:limit]
 
 
+@retry_deadlocked_write
 def _record(asset, provider, symbol, interval, points, observed_at, complete):
     with SessionLocal.begin() as db:
+        # Acquire the parent lock before touching any sync state or candle rows.
+        if db.scalar(select(Asset.id).where(Asset.id == asset.id).with_for_update(read=True, key_share=True)) is None:
+            return 0
         state = insert(HistorySync).values(
             asset_id=asset.id, provider=provider, interval=interval,
             provider_symbol=symbol, checked_at=observed_at, backfilled=bool(points) and complete,
@@ -198,6 +203,9 @@ def ingest_yahoo_history(interval="1d", limit=None, public_ids=(), *, unchecked_
             pause_yahoo(exc)
             return None
         except (YFException, KeyError, TypeError, ValueError, OSError) as exc:
+            if is_yahoo_transport_failure(exc):
+                logger.warning("%s %s chart retry deferred to the next sweep after a Yahoo connection error", symbol, interval)
+                return None
             logger.warning("%s %s chart: %s", symbol, interval, exc)
             points = []
         return points, observed_at, full

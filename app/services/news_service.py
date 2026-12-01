@@ -34,9 +34,10 @@ PROVIDERS = {
 
 
 class NewsProviderError(RuntimeError):
-    def __init__(self, message, response=None):
+    def __init__(self, message, response=None, *, retryable=False):
         super().__init__(message)
         self.response = response
+        self.retryable = retryable
 
 
 def fetch_news_page(client, provider, token, page, cutoff):
@@ -64,11 +65,17 @@ def fetch_news_page(client, provider, token, page, cutoff):
             url, params=params, headers={"Accept": "application/json", **headers},
             timeout=15, allow_redirects=False,
         )
-    except requests.RequestException:
+    except requests.Timeout:
         # A request exception can include Marketaux's query-string credential.
+        raise NewsProviderError("request timed out", retryable=True) from None
+    except requests.exceptions.SSLError:
+        raise NewsProviderError("TLS handshake failed") from None
+    except requests.ConnectionError:
+        raise NewsProviderError("connection failed", retryable=True) from None
+    except requests.RequestException:
         raise NewsProviderError("request failed") from None
     if response.status_code != 200:
-        raise NewsProviderError(f"HTTP {response.status_code}", response)
+        raise NewsProviderError(f"HTTP {response.status_code}", response, retryable=500 <= response.status_code < 600)
     try:
         body = response.json()
     except ValueError:

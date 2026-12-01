@@ -1,8 +1,11 @@
 import re
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from curl_cffi.const import CurlECode
 from curl_cffi.requests import Session as CurlSession
+from curl_cffi.requests.exceptions import RequestException
 from fastapi import HTTPException
 from yahooquery import Ticker
 from yahooquery.session_management import setup_session
@@ -12,7 +15,16 @@ YAHOO_SYMBOL = re.compile(
     r"[A-Z.-]+|[A-Z0-9-]+(?:[.-][A-Z0-9-]+)*\.[A-Z]+|\^[A-Z0-9]+(?:-[A-Z0-9]+)*|[A-Z0-9]+[A-Z0-9.-]*=F"
 )
 MAX_QUOTE_BATCH = 25
-BULK_QUOTE_BATCH = 250
+BULK_QUOTE_BATCH = 125
+TRANSIENT_YAHOO_ERRORS = {
+    CurlECode.COULDNT_RESOLVE_HOST, CurlECode.COULDNT_CONNECT, CurlECode.OPERATION_TIMEDOUT,
+    CurlECode.PARTIAL_FILE, CurlECode.GOT_NOTHING, CurlECode.SEND_ERROR, CurlECode.RECV_ERROR,
+    CurlECode.HTTP2, CurlECode.HTTP2_STREAM,
+}
+
+
+def is_yahoo_transport_failure(error):
+    return isinstance(error, RequestException) and error.code in TRANSIENT_YAHOO_ERRORS
 
 
 class YahooQuoteRateLimit(RuntimeError):
@@ -112,33 +124,49 @@ def get_formatted_quotes(symbols):
     return results
 
 
+@contextmanager
+def bulk_quote_client():
+    """Reuse the Yahoo session and its authentication across the sweep."""
+    with YahooSession(impersonate="chrome", timeout=(5, 15)) as session:
+        ticker = None
+
+        def fetch(symbols):
+            nonlocal ticker
+            symbols = list(dict.fromkeys(symbols))
+            if not symbols:
+                return {}
+            if len(symbols) > BULK_QUOTE_BATCH:
+                raise ValueError("Yahoo quote batch is too large")
+            try:
+                if ticker is None:
+                    setup_session(session)
+                    ticker = Ticker(symbols, formatted=False, session=session)
+                else:
+                    ticker.symbols = symbols
+                data = ticker.quotes
+            except YahooQuoteRateLimit:
+                raise
+            except Exception as exc:
+                if getattr(getattr(exc, "response", None), "status_code", None) == 429 or _is_rate_limited(exc):
+                    raise YahooQuoteRateLimit("Yahoo quote rate limit reached") from exc
+                raise
+            if _is_rate_limited(data) or (
+                isinstance(data, dict) and any(_is_rate_limited(data.get(symbol)) for symbol in symbols)
+            ):
+                raise YahooQuoteRateLimit("Yahoo quote rate limit reached")
+            if not isinstance(data, dict) or not any(symbol in data for symbol in symbols):
+                raise ValueError("Yahoo returned no matching quote data")
+            return {
+                symbol: {**data[symbol], "symbol": symbol}
+                for symbol in symbols if isinstance(data.get(symbol), dict) and "regularMarketPrice" in data[symbol]
+            }
+
+        yield fetch
+
+
 def get_bulk_quotes(symbols):
-    """Use the provider's multi-symbol quote endpoint."""
-    symbols = list(dict.fromkeys(symbols))
-    if not symbols:
-        return {}
-    if len(symbols) > BULK_QUOTE_BATCH:
-        raise ValueError("Yahoo quote batch is too large")
-    try:
-        with YahooSession(impersonate="chrome", timeout=10) as session:
-            setup_session(session)
-            data = Ticker(symbols, formatted=False, session=session).quotes
-    except YahooQuoteRateLimit:
-        raise
-    except Exception as exc:
-        if getattr(getattr(exc, "response", None), "status_code", None) == 429 or _is_rate_limited(exc):
-            raise YahooQuoteRateLimit("Yahoo quote rate limit reached") from exc
-        raise
-    if _is_rate_limited(data) or (
-        isinstance(data, dict) and any(_is_rate_limited(data.get(symbol)) for symbol in symbols)
-    ):
-        raise YahooQuoteRateLimit("Yahoo quote rate limit reached")
-    if not isinstance(data, dict) or not any(symbol in data for symbol in symbols):
-        raise ValueError("Yahoo returned no matching quote data")
-    return {
-        symbol: {**data[symbol], "symbol": symbol}
-        for symbol in symbols if isinstance(data.get(symbol), dict) and "regularMarketPrice" in data[symbol]
-    }
+    with bulk_quote_client() as fetch:
+        return fetch(symbols)
 
 
 def get_historical_prices(symbols, period="1d", interval="5m"):

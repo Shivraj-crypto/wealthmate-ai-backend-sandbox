@@ -6,6 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import ceil, isfinite
+from time import sleep
 from urllib.parse import urlsplit
 
 import requests
@@ -248,6 +249,26 @@ def _save_articles(provider, articles, now):
     return len(stored), len(links)
 
 
+def _request_news_page(client, provider, token, page, cutoff):
+    for attempt in range(2):
+        if not _reserve_request(provider):
+            logger.info("%s news request budget exhausted or paused", provider.name)
+            return None
+        try:
+            return fetch_news_page(client, provider, token, page, cutoff)
+        except NewsProviderError as exc:
+            status = getattr(exc.response, "status_code", None)
+            if status == 429 or (provider.market == "IN" and status == 402):
+                deadline = _pause_provider(provider, exc)
+                logger.warning("%s news paused after HTTP %s until %s", provider.name, status, deadline.isoformat())
+            elif exc.retryable and attempt == 0:
+                sleep(1)
+                continue
+            else:
+                logger.warning("%s news fetch failed (%s)", provider.name, exc)
+            return None
+
+
 def ingest_news(source="massive"):
     provider = PROVIDERS[source]
     if not (token := provider.token):
@@ -275,18 +296,8 @@ def ingest_news(source="massive"):
     articles = {}
     with requests.Session() as client:
         for page in range(1, max_pages + 1):
-            if not _reserve_request(provider):
-                logger.info("%s news request budget exhausted or paused", provider.name)
-                break
-            try:
-                batch = fetch_news_page(client, provider, token, page, cutoff)
-            except NewsProviderError as exc:
-                status = getattr(exc.response, "status_code", None)
-                if status == 429 or (provider.market == "IN" and status == 402):
-                    deadline = _pause_provider(provider, exc)
-                    logger.warning("%s news paused after HTTP %s until %s", provider.name, status, deadline.isoformat())
-                else:
-                    logger.warning("%s news fetch failed (%s)", provider.name, exc)
+            batch = _request_news_page(client, provider, token, page, cutoff)
+            if batch is None:
                 break
             page_ids = set()
             for raw in batch:
