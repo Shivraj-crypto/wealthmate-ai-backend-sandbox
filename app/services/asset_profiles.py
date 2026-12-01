@@ -19,6 +19,7 @@ from .yahoo_service import YahooQuoteRateLimit, YahooSession, _is_rate_limited
 
 logger = logging.getLogger(__name__)
 PROFILE_TTL = timedelta(days=1)
+FIRM_LOOKBACK = timedelta(days=90)
 REFRESH_INTERVAL = 3
 refresh_lock = Lock()
 next_refresh = 0.0
@@ -32,6 +33,38 @@ def count_field(raw):
     return raw if type(raw) is int and 0 < raw < 2**31 else None
 
 
+def read_recent_firm_ratings(raw, now):
+    cutoff = (now - FIRM_LOOKBACK).timestamp()
+    latest = now.timestamp()
+    module = raw.get("upgradeDowngradeHistory")
+    history = module.get("history") if isinstance(module, dict) else None
+    if not isinstance(history, list):
+        return {}
+
+    firms = {}
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        timestamp = entry.get("epochGradeDate")
+        if isinstance(timestamp, str):
+            try:
+                as_of = datetime.fromisoformat(timestamp)
+            except ValueError:
+                continue
+            if as_of.tzinfo is None:
+                as_of = as_of.replace(tzinfo=timezone.utc)
+            timestamp = as_of.timestamp()
+        firm = text_field(entry.get("firm"), 150)
+        if firm and type(timestamp) in (int, float) and cutoff <= timestamp <= latest:
+            firm = " ".join(firm.split())
+            key = firm.casefold()
+            rating = text_field(entry.get("toGrade"), 80)
+            previous = firms.get(key)
+            if previous is None or timestamp > previous[0] or (timestamp == previous[0] and not previous[2] and rating):
+                firms[key] = (timestamp, firm, rating)
+    return {firm: rating for _, firm, rating in sorted(firms.values(), key=lambda entry: entry[1].casefold())}
+
+
 def parse_profile(raw, category):
     profile = raw.get("assetProfile") or raw.get("summaryProfile") or {}
     fund = (raw.get("fundProfile") or {}).get("fundSummary") or {}
@@ -41,8 +74,9 @@ def parse_profile(raw, category):
     cap = decimal_value(detail.get("marketCap", price.get("marketCap")), 2, 24)
     trailing_pe = decimal_value(detail.get("trailingPE"), 6, 12)
     dividend_yield = decimal_value(detail.get("dividendYield"), 8, 10)
-    mean = key = count = None
+    mean = key = count = firm_ratings = None
     if category == "STOCK":
+        firm_ratings = read_recent_firm_ratings(raw, datetime.now(timezone.utc))
         mean = decimal_value(financial.get("recommendationMean"), 2, 1)
         if mean is not None and not 1 <= mean <= 5:
             mean = None
@@ -68,13 +102,15 @@ def parse_profile(raw, category):
         "recommendation_mean": mean,
         "recommendation_key": key,
         "analyst_count": count if mean is not None or key else None,
+        "analyst_firms": list(firm_ratings) if firm_ratings is not None else None,
+        "analyst_firm_ratings": firm_ratings,
     }
 
 
 def fetch_profile(asset, symbol):
     modules = ["price", "summaryDetail"]
     if asset.category == "STOCK":
-        modules += ["assetProfile", "financialData", "recommendationTrend"]
+        modules += ["assetProfile", "financialData", "recommendationTrend", "upgradeDowngradeHistory"]
     elif asset.category in ("ETF", "MUTUAL_FUND"):
         modules += ["fundProfile", "summaryProfile"]
     with YahooSession(impersonate="chrome", timeout=(3, 6)) as session:
@@ -132,7 +168,11 @@ def get_asset_profile(db, asset):
     if current and current.provider_symbol != symbol:
         current = None
     now = datetime.now(timezone.utc)
-    needs_refresh = symbol and (current is None or now - current.updated_at >= PROFILE_TTL)
+    needs_refresh = symbol and (
+        current is None
+        or now - current.updated_at >= PROFILE_TTL
+        or (asset.category == "STOCK" and current.analyst_firm_ratings is None)
+    )
     if needs_refresh and monotonic() >= next_refresh and refresh_lock.acquire(blocking=False):
         try:
             if not yahoo_paused():
@@ -157,7 +197,7 @@ def get_asset_profile(db, asset):
     high, low = history_range(db, asset.id, provider)
     fields = (
         "description", "sector", "industry", "market_cap", "trailing_pe", "dividend_yield",
-        "recommendation_mean", "recommendation_key", "analyst_count",
+        "recommendation_mean", "recommendation_key", "analyst_count", "analyst_firms", "analyst_firm_ratings",
     )
     return {
         **{field: getattr(current, field, None) for field in fields},

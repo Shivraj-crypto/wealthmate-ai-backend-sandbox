@@ -1,4 +1,5 @@
 from app.database import Base
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 
 from sqlalchemy import (
     BigInteger,
@@ -146,6 +147,8 @@ class AssetProfile(Base):
     recommendation_mean = Column(Numeric(4, 2))
     recommendation_key = Column(String(24))
     analyst_count = Column(Integer)
+    analyst_firms = Column(ARRAY(Text))
+    analyst_firm_ratings = Column(JSONB(none_as_null=True))
     updated_at = Column(DateTime(timezone=True), nullable=False)
 
 
