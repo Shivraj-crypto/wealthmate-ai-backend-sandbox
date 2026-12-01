@@ -20,6 +20,9 @@ from .yahoo_service import YahooQuoteRateLimit, YahooSession, _is_rate_limited
 logger = logging.getLogger(__name__)
 PROFILE_TTL = timedelta(days=1)
 FIRM_LOOKBACK = timedelta(days=90)
+RATING_BANDS = (
+    ("strong_buy", "strongBuy"), ("buy", "buy"), ("hold", "hold"), ("sell", "sell"), ("strong_sell", "strongSell"),
+)
 REFRESH_INTERVAL = 3
 refresh_lock = Lock()
 next_refresh = 0.0
@@ -65,6 +68,18 @@ def read_recent_firm_ratings(raw, now):
     return {firm: rating for _, firm, rating in sorted(firms.values(), key=lambda entry: entry[1].casefold())}
 
 
+def read_rating_breakdown(raw):
+    module = raw.get("recommendationTrend")
+    trend = module.get("trend") if isinstance(module, dict) else None
+    if not isinstance(trend, list):
+        return {}
+    current = next((row for row in trend if isinstance(row, dict) and row.get("period") == "0m"), {})
+    counts = {key: current.get(field) for key, field in RATING_BANDS}
+    if any(type(count) is not int or not 0 <= count < 2**31 for count in counts.values()):
+        return {}
+    return counts if any(counts.values()) else {}
+
+
 def parse_profile(raw, category):
     profile = raw.get("assetProfile") or raw.get("summaryProfile") or {}
     fund = (raw.get("fundProfile") or {}).get("fundSummary") or {}
@@ -74,9 +89,10 @@ def parse_profile(raw, category):
     cap = decimal_value(detail.get("marketCap", price.get("marketCap")), 2, 24)
     trailing_pe = decimal_value(detail.get("trailingPE"), 6, 12)
     dividend_yield = decimal_value(detail.get("dividendYield"), 8, 10)
-    mean = key = count = firm_ratings = None
+    mean = key = count = firm_ratings = rating_breakdown = None
     if category == "STOCK":
         firm_ratings = read_recent_firm_ratings(raw, datetime.now(timezone.utc))
+        rating_breakdown = read_rating_breakdown(raw)
         mean = decimal_value(financial.get("recommendationMean"), 2, 1)
         if mean is not None and not 1 <= mean <= 5:
             mean = None
@@ -84,13 +100,11 @@ def parse_profile(raw, category):
         if key not in ("strong_buy", "buy", "hold", "sell", "strong_sell"):
             key = None
         count = count_field(financial.get("numberOfAnalystOpinions"))
-        if mean is None and key is None:
-            trend = (raw.get("recommendationTrend") or {}).get("trend", [])
-            current = next((item for item in trend if item.get("period") == "0m"), {})
-            counts = [count_field(current.get(name)) or 0 for name in ("strongBuy", "buy", "hold", "sell", "strongSell")]
-            count = count_field(sum(counts))
+        if mean is None and key is None and rating_breakdown:
+            count = count_field(sum(rating_breakdown.values()))
             if count:
-                mean = decimal_value(sum(i * value for i, value in enumerate(counts, 1)) / count, 2, 1)
+                score = sum(i * value for i, value in enumerate(rating_breakdown.values(), 1))
+                mean = decimal_value(score / count, 2, 1)
     return {
         "description": text_field(profile.get("longBusinessSummary") or fund.get("longBusinessSummary"), 16000),
         "sector": text_field(profile.get("sector"), 100),
@@ -104,6 +118,7 @@ def parse_profile(raw, category):
         "analyst_count": count if mean is not None or key else None,
         "analyst_firms": list(firm_ratings) if firm_ratings is not None else None,
         "analyst_firm_ratings": firm_ratings,
+        "analyst_rating_breakdown": rating_breakdown,
     }
 
 
@@ -171,7 +186,8 @@ def get_asset_profile(db, asset):
     needs_refresh = symbol and (
         current is None
         or now - current.updated_at >= PROFILE_TTL
-        or (asset.category == "STOCK" and current.analyst_firm_ratings is None)
+        or (asset.category == "STOCK"
+            and (current.analyst_firm_ratings is None or current.analyst_rating_breakdown is None))
     )
     if needs_refresh and monotonic() >= next_refresh and refresh_lock.acquire(blocking=False):
         try:
@@ -198,6 +214,7 @@ def get_asset_profile(db, asset):
     fields = (
         "description", "sector", "industry", "market_cap", "trailing_pe", "dividend_yield",
         "recommendation_mean", "recommendation_key", "analyst_count", "analyst_firms", "analyst_firm_ratings",
+        "analyst_rating_breakdown",
     )
     return {
         **{field: getattr(current, field, None) for field in fields},

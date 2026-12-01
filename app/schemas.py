@@ -109,6 +109,7 @@ class AssetProfileResponse(BaseModel):
     analyst_count: int | None
     analyst_firms: list[str] | None = None
     analyst_firm_ratings: dict[str, str | None] | None = None
+    analyst_rating_breakdown: dict[str, int] | None = None
     week_52_high: float | None
     week_52_low: float | None
     status: Literal["available", "pending", "unsupported"]

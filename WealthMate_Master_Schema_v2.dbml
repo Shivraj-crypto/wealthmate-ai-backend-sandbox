@@ -451,6 +451,7 @@ Table asset_profiles {
   analyst_count int
   analyst_firms text[]
   analyst_firm_ratings jsonb
+  analyst_rating_breakdown jsonb
 
   updated_at timestamptz [not null, default: `now()`]
 }

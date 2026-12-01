@@ -149,6 +149,7 @@ class AssetProfile(Base):
     analyst_count = Column(Integer)
     analyst_firms = Column(ARRAY(Text))
     analyst_firm_ratings = Column(JSONB(none_as_null=True))
+    analyst_rating_breakdown = Column(JSONB(none_as_null=True))
     updated_at = Column(DateTime(timezone=True), nullable=False)
 
 
