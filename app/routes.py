@@ -1,5 +1,5 @@
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -12,13 +12,14 @@ from .models import Asset, AssetProviderSymbol, Bond, FnoFamily, IngestionProvid
 from .scheduler import INGESTION_LOCK_ID
 from .schemas import (
     AssetChartResponse, AssetPriceResponse, AssetProfileResponse, CatalogAssetResponse, FixedIncomeQuote,
-    NewsArticle, NewsMarket, NewsPage,
+    NewsArticle, NewsMarket, NewsPage, OptionChainResponse,
 )
 from .services.asset_history import CHART_RANGES, chart_history, quote_baselines
 from .services.asset_profiles import get_asset_profile
 from .services.ingestion_throttle import YAHOO
 from .services.market_sessions import SESSION_CATEGORIES, quote_window
 from .services.news_service import NEWS_FEED_SIZE
+from .services.option_chains import OPTION_SYMBOLS, get_option_chain
 
 
 router = APIRouter()
@@ -38,7 +39,7 @@ def _news_articles(db, articles):
         rows = db.execute(
             select(NewsAsset, Asset)
             .join_from(NewsAsset, Asset, NewsAsset.asset_id == Asset.id)
-            .where(NewsAsset.news_id.in_(related))
+            .where(NewsAsset.news_id.in_(related), Asset.is_listed.is_(True))
             .order_by(Asset.public_id)
         )
         for link, asset in rows:
@@ -109,7 +110,7 @@ def asset_news(
     db: db_dependency_injection, public_id: str,
     page: NewsPageNumber = 1, limit: NewsPageLimit = 20,
 ):
-    asset_id = db.scalar(select(Asset.id).where(Asset.public_id == public_id.strip().upper()))
+    asset_id = db.scalar(select(Asset.id).where(Asset.public_id == public_id.strip().upper(), Asset.is_listed.is_(True)))
     if asset_id is None:
         raise HTTPException(status_code=404, detail="Asset not found")
     candidates = (
@@ -177,7 +178,7 @@ def get_asset_price(
 ):
     """Get the latest stored price and availability for a catalog asset."""
     identifier = symbol.strip().upper()
-    asset = db.scalar(select(Asset).where(Asset.public_id == identifier))
+    asset = db.scalar(select(Asset).where(Asset.public_id == identifier, Asset.is_listed.is_(True)))
 
     if asset is None:
         provider_match = select(AssetProviderSymbol.id).where(
@@ -187,7 +188,7 @@ def get_asset_price(
         ).exists()
         matches = db.scalars(
             select(Asset)
-            .where(or_(Asset.symbol == identifier, provider_match))
+            .where(Asset.is_listed.is_(True), or_(Asset.symbol == identifier, provider_match))
             .order_by(Asset.public_id)
         ).all()
         if not matches:
@@ -217,10 +218,20 @@ def _price_payload(asset, now, family=None, history_baseline=None):
         monthly_change = (asset.current_price - history_baseline) / history_baseline
     reference_quote = None
     if family is not None and family.reference_price is not None:
+        reference_close = family.reference_previous_close
+        reference_change = (family.reference_price - reference_close) / reference_close if reference_close else None
         reference_quote = {
             "symbol": family.reference_symbol,
             "currency": family.reference_currency,
             "price": family.reference_price,
+            "previous_close": reference_close,
+            "open": family.reference_open,
+            "day_high": family.reference_day_high,
+            "day_low": family.reference_day_low,
+            "volume": family.reference_volume,
+            "week_52_high": family.reference_week_52_high,
+            "week_52_low": family.reference_week_52_low,
+            "current_change_percent": reference_change,
             "quote_timestamp": family.reference_quote_at,
             "quote_age_seconds": _quote_age(family.reference_quote_at, now),
         }
@@ -263,6 +274,7 @@ def get_asset_catalog(
         select(Asset, FnoFamily, Bond.bond_type)
         .outerjoin(FnoFamily, FnoFamily.family_asset_id == Asset.id)
         .outerjoin(Bond, Bond.asset_id == Asset.id)
+        .where(Asset.is_listed.is_(True))
         .order_by(Asset.public_id)
     )
     if ids is not None:
@@ -311,10 +323,22 @@ def get_fixed_income(db: db_dependency_injection):
 
 @router.get("/assets/{public_id}/profile", response_model=AssetProfileResponse)
 def get_market_profile(db: db_dependency_injection, public_id: str):
-    asset = db.scalar(select(Asset).where(Asset.public_id == public_id.strip().upper()))
+    asset = db.scalar(select(Asset).where(Asset.public_id == public_id.strip().upper(), Asset.is_listed.is_(True)))
     if asset is None:
         raise HTTPException(status_code=404, detail="Asset not found")
     return get_asset_profile(db, asset)
+
+
+@router.get("/assets/{public_id}/option-chain", response_model=OptionChainResponse)
+def option_chain(db: db_dependency_injection, public_id: str, expiry: date | None = None):
+    """Return calls and puts for one expiry of a listed U.S. options family."""
+    identifier = public_id.strip().upper()
+    symbol = OPTION_SYMBOLS.get(identifier)
+    if symbol is None or db.scalar(select(Asset.id).where(
+        Asset.public_id == identifier, Asset.is_listed.is_(True), Asset.category == "FNO_FAMILY",
+    )) is None:
+        raise HTTPException(404, "Options family not found")
+    return get_option_chain(symbol, expiry)
 
 
 @router.get("/assets/{public_id}/history", response_model=AssetChartResponse)
@@ -324,7 +348,7 @@ def get_asset_history(db: db_dependency_injection, public_id: str, chart_range: 
     chart_range = {"1MO": "1M", "3MO": "3M"}.get(chart_range, chart_range)
     if chart_range not in CHART_RANGES:
         raise HTTPException(status_code=400, detail="Use 1D, 1M, 3M, 1Y or 5Y")
-    asset = db.scalar(select(Asset).where(Asset.public_id == public_id.upper()))
+    asset = db.scalar(select(Asset).where(Asset.public_id == public_id.strip().upper(), Asset.is_listed.is_(True)))
     if asset is None:
         raise HTTPException(status_code=404, detail="Asset not found")
     return chart_history(db, asset, chart_range)

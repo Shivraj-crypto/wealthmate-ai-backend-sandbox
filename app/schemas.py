@@ -52,6 +52,14 @@ class ReferenceQuote(BaseModel):
     symbol: str | None
     currency: str | None
     price: float
+    previous_close: float | None = None
+    open: float | None = None
+    day_high: float | None = None
+    day_low: float | None = None
+    volume: float | None = None
+    week_52_high: float | None = None
+    week_52_low: float | None = None
+    current_change_percent: float | None = None
     quote_timestamp: datetime | None
     quote_age_seconds: int | None
 
@@ -114,6 +122,25 @@ class AssetProfileResponse(BaseModel):
     week_52_low: float | None
     status: Literal["available", "pending", "unsupported"]
     updated_at: datetime | None
+
+
+class OptionQuote(BaseModel):
+    symbol: str
+    strike: float
+    last: float | None
+    bid: float | None
+    ask: float | None
+
+
+class OptionChainResponse(BaseModel):
+    underlying_symbol: str
+    underlying_price: float | None
+    currency: str
+    expiry: date
+    expiries: list[date]
+    fetched_at: datetime
+    calls: list[OptionQuote]
+    puts: list[OptionQuote]
 
 
 class ChartPoint(BaseModel):

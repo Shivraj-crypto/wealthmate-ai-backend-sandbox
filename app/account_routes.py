@@ -47,7 +47,7 @@ def get_watchlist(db: Database, user: Account, response: Response):
     symbols = db.scalars(
         select(Asset.public_id)
         .join(UserAssetBookmark, UserAssetBookmark.asset_id == Asset.id)
-        .where(UserAssetBookmark.user_id == user.id)
+        .where(UserAssetBookmark.user_id == user.id, Asset.is_listed.is_(True))
         .order_by(UserAssetBookmark.position)
     ).all()
     return {"symbols": symbols}

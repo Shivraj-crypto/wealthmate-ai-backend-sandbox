@@ -34,6 +34,8 @@ Table assets {
   exchange varchar(50) [not null, default: 'UNKNOWN']
   currency varchar(10) [not null]         // USD, INR, etc.
 
+  is_listed boolean [not null, default: true]
+
   // Latest quote; nullable until a valid quote is available.
   current_price decimal(28, 10)
   previous_close decimal(28, 10)
@@ -221,7 +223,7 @@ Table bonds {
 
 // ============================================================
 // 8. FUTURES AND OPTIONS FAMILIES
-// The live catalog contains 15 Indian and 15 U.S. F&O families.
+// The live catalog lists 15 U.S. F&O families.
 // Each family can link to an underlying. U.S. futures can carry a rolling reference.
 // The FNO: namespace for generated individual contracts is reserved.
 // ============================================================
@@ -233,6 +235,13 @@ Table fno_families {
   // Optional rolling futures benchmark. The family asset is never a quoteable contract.
   reference_symbol varchar(150)
   reference_price decimal(28, 10)
+  reference_previous_close decimal(28, 10)
+  reference_open decimal(28, 10)
+  reference_day_high decimal(28, 10)
+  reference_day_low decimal(28, 10)
+  reference_volume decimal(28, 8)
+  reference_week_52_high decimal(28, 10)
+  reference_week_52_low decimal(28, 10)
   reference_currency varchar(10)
   reference_quote_at timestamptz
   created_at timestamptz [not null, default: `now()`]

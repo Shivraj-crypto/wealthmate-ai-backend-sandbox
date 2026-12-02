@@ -368,10 +368,26 @@ def _save_futures_quotes(targets, quotes):
                 counts["kept_newer"] += 1
                 continue
             price = values["current_price"]
-            if family.reference_quote_at == timestamp and family.reference_price == price:
-                counts["unchanged"] += 1
-                continue
-            family.reference_price = price
+            reference_values = {
+                "reference_price": price,
+                "reference_previous_close": values["previous_close"],
+                "reference_open": values["open"],
+                "reference_day_high": values["high"],
+                "reference_day_low": values["low"],
+                "reference_volume": values["volume"],
+                "reference_week_52_high": yahoo_bar_price(quote.get("fiftyTwoWeekHigh"), 1),
+                "reference_week_52_low": yahoo_bar_price(quote.get("fiftyTwoWeekLow"), 1),
+            }
+            if family.reference_quote_at == timestamp:
+                reference_values = {
+                    key: value if value is not None else getattr(family, key)
+                    for key, value in reference_values.items()
+                }
+                if all(getattr(family, key) == value for key, value in reference_values.items()):
+                    counts["unchanged"] += 1
+                    continue
+            for key, value in reference_values.items():
+                setattr(family, key, value)
             family.reference_currency = asset.currency
             family.reference_quote_at = timestamp
             point = _quote_point(asset.id, price, timestamp, quote)
@@ -414,7 +430,7 @@ def ingest_bulk_prices(public_ids=(), limit=None, *, market_hours=False):
     query = (
         select(FnoFamily.family_asset_id, FnoFamily.reference_symbol)
         .join(Asset, Asset.id == FnoFamily.family_asset_id)
-        .where(Asset.category == "FNO_FAMILY", FnoFamily.reference_symbol.is_not(None))
+        .where(Asset.category == "FNO_FAMILY", Asset.is_listed.is_(True), FnoFamily.reference_symbol.is_not(None))
         .order_by(Asset.id)
     )
     if public_ids:

@@ -66,7 +66,7 @@ def _targets(provider, interval, public_ids, limit, *, unchecked_only=False):
             references = (
                 select(Asset, FnoFamily.reference_symbol)
                 .join(FnoFamily, FnoFamily.family_asset_id == Asset.id)
-                .where(Asset.market == "US", FnoFamily.reference_symbol.is_not(None))
+                .where(Asset.market == "US", Asset.is_listed.is_(True), FnoFamily.reference_symbol.is_not(None))
             )
             queries = [query, references]
         else:

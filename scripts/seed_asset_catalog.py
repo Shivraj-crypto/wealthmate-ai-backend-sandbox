@@ -91,6 +91,8 @@ def read_audit(path: Path) -> tuple[list[dict], dict[str, dict], list[str]]:
             if asset["category"] == "BOND":
                 retired_bonds.append(public_id)
                 continue
+            if asset["category"] == "FNO_FAMILY" and asset["market"] != "US":
+                continue
             asset_key = tuple(asset[key] for key in ASSET_KEY)
             if public_id in public_ids or asset_key in asset_keys:
                 raise ValueError(f"{public_id}: duplicate catalog identity")
