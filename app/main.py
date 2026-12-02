@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, status
 
-from . import account_routes, routes
+from . import account_routes, ai_routes, routes
 from .scheduler import start_scheduler, stop_scheduler
 
 
@@ -26,3 +26,4 @@ def health_check():
 
 app.include_router(routes.router)
 app.include_router(account_routes.router)
+app.include_router(ai_routes.router)
