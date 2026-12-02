@@ -905,3 +905,34 @@ Table user_feature_usage {
 //   atomically with event processing and reconcile against verified provider state.
 // - Scope portfolio, AI, and subscription queries to the authenticated user.
 // ============================================================
+
+
+Table account_records {
+  user_id uuid [ref: > users.id]
+  collection varchar(20)
+  record_id varchar(128)
+  data jsonb [not null]
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+  indexes {
+    (user_id, collection, record_id) [pk]
+    (user_id, collection, updated_at)
+  }
+}
+
+Table account_holdings {
+  user_id uuid [ref: > users.id]
+  asset_id int [ref: > assets.id]
+  quantity decimal(28,10) [not null]
+  avg_price decimal(28,10) [not null]
+  currency varchar(10) [not null]
+  indexes {
+    (user_id, asset_id) [pk]
+  }
+}
+
+Table chat_prompt_usage {
+  user_id uuid [pk, ref: > users.id]
+  window_start timestamptz [not null]
+  count int [not null]
+}

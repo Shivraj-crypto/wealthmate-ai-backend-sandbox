@@ -16,6 +16,7 @@ from .schemas import (
 )
 from .services.asset_history import CHART_RANGES, chart_history, quote_baselines
 from .services.asset_profiles import get_asset_profile
+from .services.fx_rates import get_fx_rates
 from .services.ingestion_throttle import YAHOO
 from .services.market_sessions import SESSION_CATEGORIES, quote_window
 from .services.news_service import NEWS_FEED_SIZE
@@ -123,6 +124,14 @@ def asset_news(
 
 def _quote_age(timestamp, now):
     return max(0, int((now - timestamp).total_seconds())) if timestamp is not None else None
+
+
+@router.get("/fx/rates")
+def fx_rates():
+    rates = get_fx_rates()
+    if rates is None:
+        raise HTTPException(503, "Currency rates unavailable")
+    return rates
 
 
 @router.get("/health/ingestion")
