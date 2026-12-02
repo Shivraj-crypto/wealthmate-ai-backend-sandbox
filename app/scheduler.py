@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .database import engine
 
+from .services.billing import refresh_subscriptions
 from .services.derivative_ingestion import ingest_yahoo_derivatives
 from .services.history_ingestion import ingest_mfapi_history, ingest_yahoo_history
 from .services.market_price_ingestion import NEW_YORK
@@ -28,6 +29,7 @@ def _build_scheduler():
         "yahoo": ThreadPoolExecutor(1),
         "quotes": ThreadPoolExecutor(1),
         "news": ThreadPoolExecutor(2),
+        "billing": ThreadPoolExecutor(1),
     })
     scheduler.add_job(
         ingest_bulk_prices,
@@ -99,6 +101,10 @@ def _build_scheduler():
                 max_instances=1, coalesce=True, misfire_grace_time=300, replace_existing=True,
             )
 
+    scheduler.add_job(
+        refresh_subscriptions, "interval", minutes=2, id="subscription_refresh",
+        executor="billing", max_instances=1, coalesce=True, misfire_grace_time=90,
+    )
     return scheduler
 
 

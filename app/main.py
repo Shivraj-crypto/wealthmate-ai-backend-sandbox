@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, status
 
-from . import account_routes, ai_routes, personal_routes, routes
+from . import account_routes, ai_routes, billing_routes, digest_routes, personal_routes, routes
 from .scheduler import start_scheduler, stop_scheduler
 
 
@@ -28,3 +28,5 @@ app.include_router(routes.router)
 app.include_router(account_routes.router)
 app.include_router(ai_routes.router)
 app.include_router(personal_routes.router)
+app.include_router(billing_routes.router)
+app.include_router(digest_routes.router)

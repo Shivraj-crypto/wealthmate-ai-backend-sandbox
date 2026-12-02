@@ -936,3 +936,23 @@ Table chat_prompt_usage {
   window_start timestamptz [not null]
   count int [not null]
 }
+
+Table native_subscriptions {
+  platform varchar(10) [not null]
+  purchase_key varchar(64) [not null]
+  user_id uuid [not null, ref: > users.id]
+  store_reference text [not null]
+  product varchar(100) [not null]
+  state varchar(32) [not null]
+  expires_at timestamptz [not null]
+  renews boolean [not null]
+  grants_access boolean [not null]
+  checked_at timestamptz [not null]
+  refresh_at timestamptz
+
+  indexes {
+    (platform, purchase_key) [pk]
+    user_id
+    refresh_at
+  }
+}
