@@ -40,6 +40,15 @@ TOOL_DECLARATIONS = [
 ]
 
 
+MARKET_NEWS_TOOL = {
+    "name": "get_market_news",
+    "description": "Read stored market-wide headlines when the user asks for a market news briefing without a specific asset.",
+    "parameters": {"type": "object", "properties": {
+        "market": {"type": "string", "enum": ["US", "IN", "ALL"], "description": "Market to cover, or ALL."},
+    }, "required": ["market"]},
+}
+
+
 def _lookup(db, identifier, *, names=False):
     key = identifier.upper().strip().removeprefix("$")
     listed = select(Asset).where(Asset.is_listed.is_(True))
@@ -105,18 +114,20 @@ def get_asset_metrics(db, asset):
     })
 
 
-def get_latest_news(db, asset):
-    articles = db.scalars(
-        select(News).join(NewsAsset, NewsAsset.news_id == News.id)
-        .where(NewsAsset.asset_id == asset.id)
-        .order_by(News.published_at.desc(), News.id.desc()).limit(NEWS_LIMIT)
-    ).all()
+def news_headlines(db, query):
+    articles = db.scalars(query.order_by(News.published_at.desc(), News.id.desc()).limit(NEWS_LIMIT)).all()
     return [{
         "title": article.title[:350],
         "source": article.publisher_name or article.provider,
+        "snippet": (article.description or "")[:600],
         "link": article.article_url,
         "published_at": article.published_at.isoformat(),
     } for article in articles]
+
+
+def get_latest_news(db, asset):
+    query = select(News).join(NewsAsset, NewsAsset.news_id == News.id).where(NewsAsset.asset_id == asset.id)
+    return news_headlines(db, query)
 
 
 def compare_assets(market, symbols):
@@ -202,6 +213,20 @@ class MarketGrounding:
             if "headlines" not in snapshot:
                 return snapshot
             return {"symbol": snapshot["symbol"], "headlines": snapshot["headlines"]}
+        if name == MARKET_NEWS_TOOL["name"]:
+            market = arguments.get("market")
+            if market not in ("US", "IN", "ALL"):
+                return {"error": "invalid_market"}
+            query = select(News)
+            if market != "ALL":
+                query = query.where(News.market == market)
+            try:
+                with SessionLocal() as db:
+                    headlines = news_headlines(db, query)
+            except SQLAlchemyError:
+                return {"status": "database_unavailable"}
+            self.articles.update((item["link"], item) for item in headlines)
+            return {"headlines": headlines}
         if name == "compare_assets":
             symbols = arguments.get("symbols")
             if isinstance(symbols, list) and 2 <= len(symbols) <= MAX_SYMBOLS:

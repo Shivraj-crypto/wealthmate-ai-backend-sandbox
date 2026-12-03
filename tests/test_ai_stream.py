@@ -1,8 +1,9 @@
-﻿import json
+import json
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app import ai_routes
 from app.auth import firebase_uid
 from app.main import app
 from app.services import ai_stream
@@ -11,6 +12,12 @@ from app.services import ai_stream
 def frames(response):
     return [(lines[0][7:], json.loads(lines[1][6:]))
             for packet in response.text.strip().split("\n\n") if (lines := packet.splitlines())]
+
+
+@pytest.fixture(autouse=True)
+def mock_chat_quota(monkeypatch):
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    monkeypatch.setattr(ai_routes, "reserve_chat_prompt", lambda *_: None)
 
 
 def test_stream_requires_firebase_token():

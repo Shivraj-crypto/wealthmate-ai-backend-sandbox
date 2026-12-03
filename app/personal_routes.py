@@ -19,8 +19,7 @@ router = APIRouter(prefix="/me", tags=["personal data"])
 Collection = Literal["chats", "learning", "notes", "alerts"]
 RecordID = Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]
 Amount = Annotated[Decimal, Field(gt=0, max_digits=28, decimal_places=10)]
-PROMPT_LIMIT = 5
-PROMPT_WINDOW = timedelta(hours=48)
+CHAT_QUOTAS = {"free": (5, 48), "purple": (10, 24)}
 
 
 class RecordContent(BaseModel):
@@ -205,13 +204,16 @@ def record_trade(payload: TradeInput, db: Database, user: Account):
 
 
 def usage_snapshot(db, user, *, consume=False):
-    now = datetime.now(timezone.utc)
     if consume:
         lock_user(db, user)
+    plan = "purple" if entitlement(db, user.id)["plan"] else "free"
+    limit, window_hours = CHAT_QUOTAS[plan]
+    window = timedelta(hours=window_hours)
+    now = datetime.now(timezone.utc)
     row = db.get(ChatUsage, user.id)
-    count = row.count if row and now < row.window_start + PROMPT_WINDOW else 0
+    count = row.count if row and now < row.window_start + window else 0
     start = row.window_start if count else now
-    allowed = count < PROMPT_LIMIT
+    allowed = count < limit
     if consume and allowed:
         count += 1
         if row is None:
@@ -219,15 +221,19 @@ def usage_snapshot(db, user, *, consume=False):
         else:
             row.window_start, row.count = start, count
         db.commit()
-    return {"allowed": allowed, "remainingMessages": max(PROMPT_LIMIT - count, 0),
-            "remainingMs": max(int((start + PROMPT_WINDOW - now).total_seconds() * 1000), 0)}
+    return {"allowed": allowed, "plan": plan, "limit": limit, "windowHours": window_hours,
+            "remainingMessages": max(limit - count, 0),
+            "remainingMs": max(int((start + window - now).total_seconds() * 1000), 0)}
 
 
 @router.get("/chat-usage")
-def read_usage(db: Database, user: Account):
+def read_usage(db: Database, user: Account, response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
     return usage_snapshot(db, user)
 
 
 @router.post("/chat-usage")
-def consume_usage(db: Database, user: Account):
-    return usage_snapshot(db, user, consume=True)
+def check_legacy_usage(db: Database, user: Account):
+    # Older apps check before sending. Generation now consumes the message itself.
+    usage = usage_snapshot(db, user)
+    return {**usage, "remainingMessages": usage["remainingMessages"] - int(usage["allowed"])}

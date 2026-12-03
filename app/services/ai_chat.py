@@ -7,8 +7,9 @@ from urllib.parse import urlparse
 import requests
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
 
-from .ai_market import MAX_SYMBOLS, MarketGrounding, TOOL_DECLARATIONS
+from .ai_market import MAX_SYMBOLS, MarketGrounding
 from .ai_prompts import system_prompt
+from .ai_web import firecrawl_key
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +199,7 @@ def choice_text(data):
     return text_parts(data["choices"][0]["message"]["content"])
 
 
-def provider_request(provider, request, key, prompt, turns, *, tools=False, stream=False):
+def provider_request(provider, request, key, prompt, turns, *, tools=(), stream=False):
     limit = TOKEN_LIMITS[request.mode]
     if provider == "GEMINI":
         contents = [
@@ -217,7 +218,7 @@ def provider_request(provider, request, key, prompt, turns, *, tools=False, stre
             "contents": contents, "systemInstruction": {"parts": [{"text": prompt}]}, "generationConfig": config,
         }
         if tools:
-            body["tools"] = [{"functionDeclarations": TOOL_DECLARATIONS}]
+            body["tools"] = [{"functionDeclarations": tools}]
         elif request.web_search:
             body["tools"] = [{"google_search": {}}]
         url = GEMINI_URL.replace(":generateContent", ":streamGenerateContent?alt=sse") if stream else GEMINI_URL
@@ -250,7 +251,7 @@ def provider_request(provider, request, key, prompt, turns, *, tools=False, stre
         if request.purpose == "research":
             body["response_format"] = {"type": "json_object"}
     if tools:
-        body["tools"] = [{"type": "function", "function": tool} for tool in TOOL_DECLARATIONS]
+        body["tools"] = [{"type": "function", "function": tool} for tool in tools]
     if stream:
         body["stream"] = True
     return url, headers, body
@@ -297,7 +298,7 @@ def model_settings(request):
     order = ("GEMINI",) if request.image else tuple(dict.fromkeys(
         provider for provider in (request.preferred_model, *MODELS) if provider
     ))
-    if request.mode == "search_internet" and not os.getenv("MISTRAL_AGENT_ID", "").strip():
+    if request.mode == "search_internet" and not (firecrawl_key(request) or os.getenv("MISTRAL_AGENT_ID", "").strip()):
         order = tuple(sorted(order, key=lambda provider: provider == "MISTRAL"))
     return [(provider, keys[provider]) for provider in order if keys[provider]]
 
@@ -354,6 +355,16 @@ def valid_output(text, purpose):
 
 
 def generate_reply(request: ChatRequest) -> ChatReply:
+    if (web_key := firecrawl_key(request)):
+        from .ai_stream import reply_events
+
+        for kind, data in reply_events(request, web_key):
+            if kind == "done":
+                return ChatReply.model_validate(data)
+            if kind == "error":
+                raise GenerationError(data["status"], data["detail"], data.get("retry_after"))
+        raise GenerationError(502, "The response was interrupted.")
+
     adapters = {"MISTRAL": mistral, "GROQ": groq, "GEMINI": gemini}
     turns, prompt, _ = prepare_turn(request, MarketGrounding())
     failures = []

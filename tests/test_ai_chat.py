@@ -1,8 +1,16 @@
+import pytest
 from fastapi.testclient import TestClient
 
+from app import ai_routes
 from app.auth import firebase_uid
 from app.main import app
 from app.services import ai_chat
+
+
+@pytest.fixture(autouse=True)
+def mock_chat_quota(monkeypatch):
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    monkeypatch.setattr(ai_routes, "reserve_chat_prompt", lambda *_: None)
 
 
 def test_chat_requires_firebase_token():
