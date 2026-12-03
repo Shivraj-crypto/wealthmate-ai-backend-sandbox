@@ -1,4 +1,4 @@
-﻿"""Authenticated storage for chats, holdings, and learning data."""
+"""Authenticated storage for chats, holdings, and learning data."""
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -10,9 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
-from .account_routes import Account, AssetID, Database
+from .account_routes import Account, AccountProfile, AssetID, Database, watchlist_symbols
 from .models import Asset, User
 from .personal_models import AccountHolding, AccountRecord, ChatUsage
+from .services.billing import entitlement
 
 router = APIRouter(prefix="/me", tags=["personal data"])
 Collection = Literal["chats", "learning", "notes", "alerts"]
@@ -135,6 +136,18 @@ def list_holdings(db: Database, user: Account):
 
 def lock_user(db, user):
     db.execute(select(User.id).where(User.id == user.id).with_for_update()).scalar_one()
+
+
+@router.get("/bootstrap")
+def account_bootstrap(db: Database, user: Account, response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
+    return {
+        "profile": AccountProfile.model_validate(user, from_attributes=True),
+        "watchlist": watchlist_symbols(db, user),
+        "holdings": holdings_for_user(db, user),
+        "subscription": entitlement(db, user.id),
+        "learningProgress": get_record("learning", "progress", db, user),
+    }
 
 
 @router.put("/holdings/{symbol}")

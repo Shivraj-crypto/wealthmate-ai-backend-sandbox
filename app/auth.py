@@ -4,11 +4,13 @@ import logging
 import os
 from datetime import datetime, timezone
 from functools import partial
-from threading import Lock
+from threading import Lock, local
 from typing import Annotated
 
 import firebase_admin
 import requests
+from cachecontrol import CacheControl
+from cachecontrol.cache import DictCache
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from firebase_admin import auth
@@ -21,6 +23,19 @@ from google.oauth2.id_token import verify_firebase_token
 logger = logging.getLogger(__name__)
 bearer = HTTPBearer(auto_error=False)
 initialization_lock = Lock()
+certificate_cache = DictCache()
+firebase_transport = local()
+
+
+def firebase_http_request():
+    transport = getattr(firebase_transport, "request", None)
+    if transport is None:
+        # Reuse connections per worker. The shared cache holds public GET responses
+        # only, so account lookups still verify revocation for every request.
+        session = CacheControl(requests.Session(), cache=certificate_cache)
+        transport = Request(session=session)
+        firebase_transport.request = transport
+    return transport
 
 
 def firebase_app():
@@ -39,8 +54,9 @@ def lookup_firebase_uid(token: str, project: str, api_key: str, auth_error: HTTP
     unavailable = HTTPException(503, "Authentication unavailable")
     if token.count(".") != 2:
         raise auth_error
+    transport = firebase_http_request()
     try:
-        claims = verify_firebase_token(token, partial(Request(), timeout=5), audience=project)
+        claims = verify_firebase_token(token, partial(transport, timeout=5), audience=project)
     except ValueError as error:
         raise auth_error from error
     except (requests.RequestException, GoogleAuthError) as error:
@@ -54,7 +70,7 @@ def lookup_firebase_uid(token: str, project: str, api_key: str, auth_error: HTTP
         raise auth_error
 
     try:
-        response = requests.post(
+        response = transport.session.post(
             "https://identitytoolkit.googleapis.com/v1/accounts:lookup",
             headers={"X-Goog-Api-Key": api_key}, json={"idToken": token},
             timeout=(4, 6), allow_redirects=False,

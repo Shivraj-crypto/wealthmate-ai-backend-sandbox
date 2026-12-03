@@ -61,16 +61,19 @@ def update_profile(payload: ProfileUpdate, db: Database, user: Account, response
     return user
 
 
-@router.get("/watchlist", response_model=BookmarkList)
-def get_watchlist(db: Database, user: Account, response: Response):
-    response.headers["Cache-Control"] = "private, no-store"
-    symbols = db.scalars(
+def watchlist_symbols(db, user):
+    return db.scalars(
         select(Asset.public_id)
         .join(UserAssetBookmark, UserAssetBookmark.asset_id == Asset.id)
         .where(UserAssetBookmark.user_id == user.id, Asset.is_listed.is_(True))
         .order_by(UserAssetBookmark.position)
     ).all()
-    return {"symbols": symbols}
+
+
+@router.get("/watchlist", response_model=BookmarkList)
+def get_watchlist(db: Database, user: Account, response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"symbols": watchlist_symbols(db, user)}
 
 
 @router.put("/watchlist", response_model=BookmarkList)

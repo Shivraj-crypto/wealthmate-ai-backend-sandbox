@@ -1,4 +1,4 @@
-﻿from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient
 
 from app.auth import firebase_uid
 from app.main import app
@@ -110,7 +110,9 @@ def test_chat_checks_firebase_session_when_admin_credentials_are_missing(monkeyp
 
     monkeypatch.setattr(auth_module.auth, "verify_id_token", missing_credentials)
     monkeypatch.setattr(auth_module, "verify_firebase_token", verify_token)
-    monkeypatch.setattr(auth_module.requests, "post", lookup)
+    transport = auth_module.firebase_http_request()
+    monkeypatch.setattr(transport.session, "post", lookup)
+    monkeypatch.setattr(auth_module, "firebase_http_request", lambda: transport)
     monkeypatch.setattr("app.ai_routes.generate_reply", lambda request: {
         "text": "Authenticated reply", "modelName": "WealthMate AI", "modelId": "MISTRAL",
     })
