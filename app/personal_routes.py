@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Response
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from .account_routes import Account, AccountProfile, AssetID, Database, watchlist_symbols
@@ -20,6 +20,7 @@ Collection = Literal["chats", "learning", "notes", "alerts"]
 RecordID = Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]
 Amount = Annotated[Decimal, Field(gt=0, max_digits=28, decimal_places=10)]
 CHAT_QUOTAS = {"free": (5, 48), "purple": (10, 24)}
+MAX_SAVED_CHATS = 20
 
 
 class RecordContent(BaseModel):
@@ -54,22 +55,43 @@ def record_key(user, collection, record_id):
     return {"user_id": user.id, "collection": collection, "record_id": record_id}
 
 
+def require_chat_history(db, user):
+    if not entitlement(db, user.id)["plan"]:
+        raise HTTPException(403, "Upgrade to Purple to keep your chat history.")
+
+
 @router.get("/records/{collection}")
 def list_records(collection: Collection, db: Database, user: Account):
+    limit = 1000
+    if collection == "chats":
+        require_chat_history(db, user)
+        limit = MAX_SAVED_CHATS
     rows = db.scalars(select(AccountRecord).where(
         AccountRecord.user_id == user.id, AccountRecord.collection == collection,
-    ).order_by(AccountRecord.updated_at.desc(), AccountRecord.record_id).limit(1000))
+    ).order_by(AccountRecord.updated_at.desc(), AccountRecord.record_id).limit(limit))
     return [serialize_record(record) for record in rows]
 
 
 @router.get("/records/{collection}/{record_id}")
 def get_record(collection: Collection, record_id: RecordID, db: Database, user: Account):
+    if collection == "chats":
+        require_chat_history(db, user)
     row = db.get(AccountRecord, record_key(user, collection, record_id))
     return serialize_record(row) if row is not None else None
 
 
 def write_record(db, user, collection, record_id, data, *, merge):
     key = record_key(user, collection, record_id)
+    if collection == "chats":
+        lock_user(db, user)
+        require_chat_history(db, user)
+        existing_id = db.scalar(select(AccountRecord.record_id).filter_by(**key))
+        if existing_id is None:
+            saved_count = db.scalar(select(func.count()).select_from(AccountRecord).where(
+                AccountRecord.user_id == user.id, AccountRecord.collection == collection,
+            ))
+            if saved_count >= MAX_SAVED_CHATS:
+                raise HTTPException(409, f"You can save up to {MAX_SAVED_CHATS} chats. Delete one to make room.")
     now = datetime.now(timezone.utc)
     statement = insert(AccountRecord).values(**key, data=data, updated_at=now)
     if merge:
@@ -97,6 +119,8 @@ def patch_record(collection: Collection, record_id: RecordID, payload: RecordCon
 
 @router.delete("/records/{collection}/{record_id}", status_code=204)
 def remove_record(collection: Collection, record_id: RecordID, db: Database, user: Account):
+    if collection == "chats":
+        lock_user(db, user)
     db.execute(delete(AccountRecord).filter_by(**record_key(user, collection, record_id)))
     db.commit()
     return Response(status_code=204)
@@ -106,6 +130,7 @@ def remove_record(collection: Collection, record_id: RecordID, db: Database, use
 def clear_records(collection: Collection, db: Database, user: Account):
     if collection != "chats":
         raise HTTPException(405, "This collection cannot be cleared")
+    lock_user(db, user)
     db.execute(delete(AccountRecord).filter_by(user_id=user.id, collection=collection))
     db.commit()
     return Response(status_code=204)

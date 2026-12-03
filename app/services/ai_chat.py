@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlparse
 
 import requests
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, field_validator, model_validator
 
 from .ai_market import MAX_SYMBOLS, MarketGrounding
 from .ai_prompts import system_prompt
@@ -21,6 +21,8 @@ MISTRAL_URL = "https://api.mistral.ai/v1"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent"
 TIMEOUT = (4, 16)
+MAX_HISTORY_MESSAGES = 6
+MAX_HISTORY_CHARACTERS = 4000
 
 ChatText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
 
@@ -64,7 +66,7 @@ class ChatContext(BaseModel):
 class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     message: Annotated[str, StringConstraints(strip_whitespace=True, max_length=12000)] = ""
-    history: list[Turn] = Field(default_factory=list, max_length=6)
+    history: list[Turn] = Field(default_factory=list, max_length=MAX_HISTORY_MESSAGES)
     context: ChatContext | Annotated[str, StringConstraints(max_length=32000)] | None = None
     mode: Literal["normal", "think_deep", "search_internet", "research"] = "normal"
     purpose: Literal["chat", "ticker", "research", "notification"] = "chat"
@@ -74,6 +76,19 @@ class ChatRequest(BaseModel):
     data_chart: bool = False
     asset_symbol: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] | None = None
     symbol_hints: list[Annotated[str, StringConstraints(max_length=160)]] = Field(default_factory=list, max_length=MAX_SYMBOLS)
+
+    @field_validator("history")
+    @classmethod
+    def limit_history_characters(cls, turns):
+        remaining = MAX_HISTORY_CHARACTERS
+        recent = []
+        for turn in reversed(turns):
+            if not remaining:
+                break
+            content = turn.content[:remaining].rstrip()
+            recent.append(turn.model_copy(update={"content": content}))
+            remaining -= len(content)
+        return list(reversed(recent))
 
     @model_validator(mode="after")
     def validate_request_type(self):
