@@ -1,0 +1,24 @@
+# Include only files used by the backend image.
+**
+!requirement.txt
+!alembic.ini
+!asset_provider_mapping_audit.csv
+!app/
+!app/**
+!alembic/
+!alembic/**
+!scripts/
+!scripts/**
+
+# Exclude local caches, credentials, and the experimental app.
+app/sandboxTest/
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/credentials/
+**/*.json
+**/*.key
+**/*.pem
+**/*.p8
+**/*.p12
+**/*.der
